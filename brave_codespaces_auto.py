@@ -1,0 +1,2797 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""
+brave_codespaces_auto.py
+========================
+
+End-to-end automation for the daily Codespaces -> webtop workflow.
+
+What it does
+------------
+1. Starts Brave in the requested profile with the DevTools protocol enabled
+   (restarts Brave first if it is already running without it).
+2. Opens https://github.com/codespaces and closes every other tab.
+3. Opens the existing Jupyter codespace through its "..." menu ->
+   "Open in browser". If there is no such codespace it clicks
+   "Use this template" on the Jupyter Notebook template instead.
+4. Waits for the editor and the terminal, then runs:
+
+       docker compose down
+       docker compose up -d
+       docker logs -f debian_gui
+
+   Before the docker commands it pastes docker-compose.yml with the heredoc
+   (exactly as specified) as a single block and submits it once, then writes
+   the same file again from one base64 line typed slowly: a paste that arrives
+   while a resumed codespace is still attaching its terminal can be dropped or
+   reordered, and docker only reports "empty compose file". The file is also
+   read back through the editor, but only as a log line - the editor sometimes
+   opens a file without painting it, so that check never fails a profile. The
+   first visit also shows the "Trust Folder & Continue" prompt, which is
+   accepted automatically.
+5. Opens the Ports view, waits for the port to get its green dot (the row is
+   read every 2s so the run moves on the moment the port is up, and the
+   status is logged every 30s with the time left), polls the forwarded URL
+   until GitHub's proxy routes it (right after a codespace resumes it answers
+   an empty 404, which Brave shows as "HTTP ERROR 404"),
+   opens it in a new tab and reloads it until the webtop inside the container
+   answers (the port goes green before the container has finished booting,
+   which otherwise leaves a 502 page on screen). A brand-new template
+   downloads the webtop image first, so this wait can take several minutes
+   and is allowed up to 15 for that first run.
+6. Waits for the desktop behind the forwarded port to finish loading, then
+   switches to it, opens a terminal with Ctrl+Alt+T and runs:
+
+       git clone https://github.com/Kj-Anis/psm2.git
+       cd psm2
+       CPU_PERCENT=50 bash deploy-kryptex.sh
+
+   The wait matters: the forwarded URL answers (and even shows the Selkies
+   shell) long before the GUI is up, and keys sent before the first frame
+   reaches the desktop are dropped. The clone happens inside the webtop
+   container, not in the codespace terminal - that container has its own
+   filesystem and its own network.
+7. With --profiles the same six steps run once per selected profile. Brave is
+   closed and relaunched into the next profile in between, because one Brave
+   instance cannot switch profile while it holds the DevTools port. A failure
+   in one profile is reported and the batch continues with the next one.
+   After the profile question the script asks "Loop count [Enter = 1]" and
+   repeats the whole program that many times (--loops N answers up front).
+   A pass is not just the six deploy steps: it also waits out each profile's
+   hour and stops the codespaces, and only then does the next pass start.
+   Typing 2 therefore gives every profile two separate one-hour sessions.
+   Between two passes the script waits a random 7-20 minutes (--loop-sleep
+   MIN-MAX changes the range, a single number fixes it, 0 removes it) so the
+   codespaces are not reopened the second they were stopped.
+8. One hour after a profile's codespace was entered, the script switches back
+   to that profile, opens a fresh https://github.com/codespaces and, if the
+   row for this template shows "Active", opens its "..." menu and clicks
+   "Stop codespace". Each profile has its own one-hour deadline. The script
+   keeps its window open until every codespace has been stopped; Ctrl+C
+   cancels the timer, and --no-stop skips it entirely.
+9. Brave is not left open while the timer runs: as soon as the last profile of
+   a pass has finished its GitHub/docker/webtop work, Brave is closed. The stop
+   round starts it again for each profile (the codespace has to be stopped by
+   clicking in the browser) and closes it once every codespace is stopped, so a
+   finished run leaves no window behind. --keep-brave keeps it open, and Ctrl+C
+   leaves it open too so an interrupted state can be inspected.
+10. A profile that fails is retried once (--retries N, --retry-delay SEC)
+   before the summary reports FAILED, because most failures are timing: a
+   codespace that is still booting while its menu has no "Open in Browser" yet,
+   or an editor tab that closes while the script connects. The whole run is
+   mirrored into logs/run-<date>-<time>.log, a failed step logs where it
+   stopped and saves shots/<profile>/99-failed.png, and a codespace that was
+   started but never entered is still stopped with the others.
+
+Usage
+-----
+    python brave_codespaces_auto.py                # asks for the profile count
+    python brave_codespaces_auto.py --profile 2 --port 6080   # one profile only
+    python brave_codespaces_auto.py --profiles 6     # profiles 1..6, no question
+    python brave_codespaces_auto.py --profiles 1-4   # a range
+    python brave_codespaces_auto.py --profiles 1,3   # only those two
+    python brave_codespaces_auto.py --profiles 1-4 --debug
+    python brave_codespaces_auto.py --profiles 6 --loops 3   # three full passes
+    python brave_codespaces_auto.py --loops 3 --loop-sleep 45-90   # longer pause
+    python brave_codespaces_auto.py --stop-delay 30  # stop 30 min after entry
+    python brave_codespaces_auto.py --no-stop        # leave the codespaces running
+    python brave_codespaces_auto.py --stop-only      # stop them now, no deploy
+    python brave_codespaces_auto.py --keep-brave     # leave Brave open at the end
+    python brave_codespaces_auto.py --retries 2      # retry a failed profile twice
+    python brave_codespaces_auto.py --stop-after port
+    python brave_codespaces_auto.py --clone "" --deploy ""   # skip the repo step
+
+Started without --profile or --profiles, the script prints the profile list and
+asks "Profile count [Enter = N]". N is the number of numbered daily profiles
+Brave currently has, so after creating profile 7 the default becomes 7 with no
+code change; typing another count, a range or a list overrides it.
+
+With --profiles (or with no flag at all) the whole pipeline
+(dashboard -> codespace -> docker -> port -> webtop clone + deploy) runs once
+per profile, sequentially. Brave is restarted into each profile in turn, so
+every profile uses its own GitHub session and its own codespace. Screenshots go
+to shots/profile-<name>/ so runs do not overwrite each other.
+
+Windows only, no third-party packages (Win32 API + the DevTools protocol over
+a hand-rolled WebSocket client).
+"""
+
+from __future__ import annotations
+
+import argparse
+import base64
+import json
+import os
+import random
+import re
+import socket
+import struct
+import subprocess
+import sys
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+from pathlib import Path
+from urllib.parse import urlparse
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import brave_profile_switch as bp  # noqa: E402  (window + profile helpers)
+
+DEFAULT_URL = "https://github.com/codespaces"
+DEFAULT_REPO = "codespaces-jupyter"
+DEFAULT_CARD = "Jupyter Notebook"
+
+COMPOSE_TEXT = """\
+services:
+  debian-desktop:
+    image: lscr.io/linuxserver/webtop:debian-xfce
+    container_name: debian_gui
+    privileged: true
+    ports:
+      - '6080:3000'
+"""
+
+COMPOSE_HEREDOC = (
+    "cat << 'EOF' > docker-compose.yml\n"
+    + COMPOSE_TEXT.rstrip("\n")
+    + "\nEOF"
+)
+
+# The file is read back through the editor after it is written: a paste that
+# arrives while a resumed codespace is still attaching its terminal can come
+# out mangled and leave an empty docker-compose.yml behind ("empty compose
+# file"), which docker happily ignores.
+COMPOSE_TOKENS = ("debian_gui", "6080:3000", "webtop:debian-xfce")
+
+DOCKER_COMMANDS = [
+    "docker compose down",
+    "docker compose up -d",
+    "docker logs -f debian_gui",
+]
+
+DEFAULT_CLONE = "https://github.com/Kj-Anis/psm2.git"
+DEFAULT_DEPLOY = "CPU_PERCENT=50 bash deploy-kryptex.sh"
+
+# Ports view: the green dot is read every PORT_POLL_INTERVAL seconds so the run
+# continues the moment the port comes up, while a status line is written only
+# every PORT_STATUS_INTERVAL seconds to keep the log readable. The public URL is
+# probed every PORT_PROBE_INTERVAL seconds, because the Ports view is the least
+# reliable part of the web editor.
+PORT_POLL_INTERVAL = 2.0
+PORT_STATUS_INTERVAL = 30.0
+PORT_PROBE_INTERVAL = 10.0
+
+SHOTS_DIR = Path.cwd() / "shots"
+SHOT_SUBDIR: str | None = None     # per-profile folder, set by main()
+
+
+LOGS_DIR = Path.cwd() / "logs"
+LOG_FILE: Path | None = None        # mirrored copy of the console output
+_log_handle = None
+
+
+# --------------------------------------------------------------------------- #
+# Logging
+# --------------------------------------------------------------------------- #
+
+LOG_PREFIX = ""          # set per profile when several are running
+
+
+def start_log() -> None:
+    """Mirror the console output into logs/run-<date>-<time>.log.
+
+    A profile that failed used to leave no trace once the console was closed,
+    so the reason for a FAILED line in the summary was lost. The log file keeps
+    every step of the run (and of the stop round) for later inspection."""
+    global LOG_FILE, _log_handle
+    try:
+        LOGS_DIR.mkdir(parents=True, exist_ok=True)
+        LOG_FILE = LOGS_DIR / time.strftime("run-%Y%m%d-%H%M%S.log")
+        _log_handle = LOG_FILE.open("a", encoding="utf-8", buffering=1)
+    except OSError:
+        LOG_FILE = None
+        _log_handle = None
+
+
+def log(message: str) -> None:
+    line = f"[codespaces] {LOG_PREFIX}{message}"
+    print(line, flush=True)
+    if _log_handle is not None:
+        try:
+            _log_handle.write(f"{time.strftime('%H:%M:%S')} {line}\n")
+        except (OSError, ValueError):
+            pass
+
+
+# --------------------------------------------------------------------------- #
+# Minimal WebSocket client (RFC 6455, client side, text frames only)
+# --------------------------------------------------------------------------- #
+
+class WebSocket:
+    def __init__(self, url: str, timeout: float = 120.0):
+        parsed = urlparse(url)
+        self.sock = socket.create_connection((parsed.hostname, parsed.port or 80), timeout=timeout)
+        key = base64.b64encode(os.urandom(16)).decode("ascii")
+        path = parsed.path or "/"
+        if parsed.query:
+            path += "?" + parsed.query
+        handshake = (
+            f"GET {path} HTTP/1.1\r\n"
+            f"Host: {parsed.hostname}:{parsed.port}\r\n"
+            "Upgrade: websocket\r\n"
+            "Connection: Upgrade\r\n"
+            f"Sec-WebSocket-Key: {key}\r\n"
+            "Sec-WebSocket-Version: 13\r\n\r\n"
+        )
+        self.sock.sendall(handshake.encode("ascii"))
+        response = b""
+        while b"\r\n\r\n" not in response:
+            chunk = self.sock.recv(4096)
+            if not chunk:
+                raise RuntimeError("WebSocket handshake failed")
+            response += chunk
+        status = response.split(b"\r\n", 1)[0]
+        if b"101" not in status:
+            raise RuntimeError("WebSocket handshake rejected: " + repr(status))
+        self._buffer = response.split(b"\r\n\r\n", 1)[1]
+
+    # -- low level ---------------------------------------------------------- #
+
+    def _read(self, count: int) -> bytes:
+        data = self._buffer
+        while len(data) < count:
+            chunk = self.sock.recv(max(4096, count - len(data)))
+            if not chunk:
+                raise RuntimeError("WebSocket closed")
+            data += chunk
+        self._buffer = data[count:]
+        return data[:count]
+
+    def _send_frame(self, opcode: int, payload: bytes) -> None:
+        header = bytearray([0x80 | opcode])
+        length = len(payload)
+        if length < 126:
+            header.append(0x80 | length)
+        elif length < 65536:
+            header.append(0x80 | 126)
+            header += struct.pack(">H", length)
+        else:
+            header.append(0x80 | 127)
+            header += struct.pack(">Q", length)
+        mask = os.urandom(4)
+        header += mask
+        masked = bytes(byte ^ mask[index % 4] for index, byte in enumerate(payload))
+        self.sock.sendall(bytes(header) + masked)
+
+    def _read_frame(self) -> tuple[bool, int, bytes]:
+        first, second = self._read(2)
+        fin = bool(first & 0x80)
+        opcode = first & 0x0F
+        length = second & 0x7F
+        if length == 126:
+            length = struct.unpack(">H", self._read(2))[0]
+        elif length == 127:
+            length = struct.unpack(">Q", self._read(8))[0]
+        if second & 0x80:  # masked (servers do not normally mask)
+            mask = self._read(4)
+            payload = bytearray(self._read(length))
+            for index in range(length):
+                payload[index] ^= mask[index % 4]
+            payload = bytes(payload)
+        else:
+            payload = self._read(length)
+        return fin, opcode, payload
+
+    # -- public ------------------------------------------------------------- #
+
+    def send(self, text: str) -> None:
+        self._send_frame(0x1, text.encode("utf-8"))
+
+    def recv(self) -> str:
+        buffer = b""
+        while True:
+            fin, opcode, payload = self._read_frame()
+            if opcode == 0x8:
+                raise RuntimeError("WebSocket closed by peer")
+            if opcode == 0x9:
+                self._send_frame(0xA, payload)
+                continue
+            if opcode == 0xA:
+                continue
+            buffer += payload
+            if fin:
+                return buffer.decode("utf-8", "replace")
+
+    def close(self) -> None:
+        try:
+            self._send_frame(0x8, b"")
+        except Exception:
+            pass
+        try:
+            self.sock.close()
+        except Exception:
+            pass
+
+
+# --------------------------------------------------------------------------- #
+# DevTools protocol
+# --------------------------------------------------------------------------- #
+
+class CdpError(RuntimeError):
+    pass
+
+
+class CdpPage:
+    def __init__(self, ws_url: str):
+        self.ws = WebSocket(ws_url)
+        self._id = 0
+
+    def call(self, method: str, **params):
+        self._id += 1
+        self.ws.send(json.dumps({"id": self._id, "method": method, "params": params}))
+        while True:
+            message = json.loads(self.ws.recv())
+            if message.get("id") != self._id:
+                continue  # event
+            if "error" in message:
+                raise CdpError(f"{method}: {message['error']}")
+            return message.get("result", {})
+
+    def _eval(self, expression: str, await_promise: bool = False):
+        result = self.call(
+            "Runtime.evaluate",
+            expression=expression,
+            returnByValue=True,
+            awaitPromise=await_promise,
+            userGesture=True,
+        )
+        if "exceptionDetails" in result:
+            details = result["exceptionDetails"]
+            description = (details.get("exception") or {}).get("description") or json.dumps(details)
+            raise CdpError(description.splitlines()[0])
+        return (result.get("result") or {}).get("value")
+
+    def eval(self, expression: str, await_promise: bool = False):
+        """Evaluate JS, re-injecting the helpers after a navigation if needed."""
+        last: CdpError | None = None
+        for _attempt in range(4):
+            try:
+                return self._eval(expression, await_promise)
+            except CdpError as error:
+                last = error
+                message = str(error)
+                if "Execution context was destroyed" in message or "Cannot find context" in message:
+                    time.sleep(0.4)
+                    continue
+                if "__bcs" in expression and "is not defined" in message:
+                    try:
+                        self._eval(HELPERS, False)
+                    except CdpError:
+                        time.sleep(0.4)
+                    continue
+                raise
+        raise last or CdpError("evaluation failed")
+
+    def click(self, x: float, y: float) -> None:
+        for kind, buttons in (("mouseMoved", 0), ("mousePressed", 1), ("mouseReleased", 0)):
+            self.call(
+                "Input.dispatchMouseEvent",
+                type=kind,
+                x=x,
+                y=y,
+                button="left" if kind != "mouseMoved" else "none",
+                buttons=buttons,
+                clickCount=1,
+            )
+
+    def key(self, key: str, code: str = "", vk: int = 0, text: str | None = None,
+            modifiers: int = 0) -> None:
+        self.call("Input.dispatchKeyEvent", type="keyDown", key=key, code=code or key,
+                  windowsVirtualKeyCode=vk, nativeVirtualKeyCode=vk, text=text or "",
+                  unmodifiedText=text or "", modifiers=modifiers)
+        self.call("Input.dispatchKeyEvent", type="keyUp", key=key, code=code or key,
+                  windowsVirtualKeyCode=vk, nativeVirtualKeyCode=vk, modifiers=modifiers)
+
+    def type_text(self, text: str, delay: float = 0.0) -> None:
+        """Type text as key events.
+
+        delay is needed for the codespace terminal: a resumed codespace echoes
+        input through the remote connection and fast key streams can arrive
+        out of order (a dropped "c" turned "cat" into "at" and produced an
+        empty docker-compose.yml)."""
+        for char in text:
+            self.call("Input.dispatchKeyEvent", type="keyDown", key=char, text=char, unmodifiedText=char)
+            self.call("Input.dispatchKeyEvent", type="keyUp", key=char)
+            if delay:
+                time.sleep(delay)
+
+    def enter(self) -> None:
+        self.key("Enter", "Enter", 13, "\r")
+
+    def shot(self, name: str) -> None:
+        data = self.call("Page.captureScreenshot", format="png").get("data")
+        if not data:
+            return
+        base = SHOTS_DIR / SHOT_SUBDIR if SHOT_SUBDIR else SHOTS_DIR
+        base.mkdir(parents=True, exist_ok=True)
+        path = base / f"{name}.png"
+        path.write_bytes(base64.b64decode(data))
+        log(f"screenshot -> {path}")
+
+
+# --------------------------------------------------------------------------- #
+# DevTools HTTP endpoints
+# --------------------------------------------------------------------------- #
+
+def http_json(url: str, method: str = "GET", timeout: float = 5.0):
+    request = urllib.request.Request(url, method=method)
+    with urllib.request.urlopen(request, timeout=timeout) as response:
+        return json.loads(response.read().decode("utf-8"))
+
+
+def cdp_ready(port: int) -> bool:
+    try:
+        http_json(f"http://127.0.0.1:{port}/json/version", timeout=2)
+        return True
+    except Exception:
+        return False
+
+
+def list_targets(port: int) -> list[dict]:
+    try:
+        return http_json(f"http://127.0.0.1:{port}/json/list")
+    except Exception:
+        return []
+
+
+def create_target(port: int, url: str) -> dict:
+    endpoint = f"http://127.0.0.1:{port}/json/new?{urllib.parse.quote(url, safe=':/?=&')}"
+    try:
+        return http_json(endpoint, method="PUT")
+    except Exception:
+        return http_json(endpoint, method="GET")
+
+
+def close_target(port: int, target_id: str) -> None:
+    try:
+        http_json(f"http://127.0.0.1:{port}/json/close/{target_id}")
+    except Exception:
+        pass
+
+
+def activate_target(port: int, target_id: str) -> None:
+    """Bring a tab to the front; background tabs throttle rendering and input."""
+    try:
+        urllib.request.urlopen(f"http://127.0.0.1:{port}/json/activate/{target_id}", timeout=5).read()
+    except Exception:
+        pass
+
+
+# --------------------------------------------------------------------------- #
+# Brave lifecycle
+# --------------------------------------------------------------------------- #
+
+def brave_windows() -> list[int]:
+    return [hwnd for hwnd, _area in bp._visible_brave_windows()]
+
+
+def brave_running() -> bool:
+    """True if any brave.exe process exists, including windowless ones."""
+    try:
+        result = subprocess.run(
+            ["tasklist", "/FI", "IMAGENAME eq brave.exe", "/NH"],
+            capture_output=True, text=True, timeout=15,
+        )
+        return "brave.exe" in result.stdout.lower()
+    except (OSError, subprocess.SubprocessError):
+        return bool(brave_windows())
+
+
+def wait_for_brave_exit(timeout: float = 20.0) -> bool:
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        if not brave_running():
+            return True
+        time.sleep(0.5)
+    return False
+
+
+def close_brave() -> None:
+    """Close every Brave window; fall back to a hard kill if a dialog blocks it."""
+    WM_CLOSE = 0x0010
+    windows = brave_windows()
+    if not windows:
+        return
+    for hwnd in windows:
+        bp.user32.PostMessageW(hwnd, WM_CLOSE, 0, 0)
+    for _ in range(15):
+        time.sleep(1.0)
+        if not brave_windows():
+            return
+    log("Brave is still open (close confirmation); terminating it.")
+    subprocess.run(["taskkill", "/F", "/IM", "brave.exe"], capture_output=True)
+    time.sleep(2.0)
+
+
+def shutdown_brave() -> bool:
+    """Close Brave at the end of the run.
+
+    The visible windows get WM_CLOSE first; an instance that kept running in
+    the background (or ignored the close dialog) is terminated afterwards, so
+    the machine is left without a stray brave.exe."""
+    if not brave_running():
+        return True
+    log("closing Brave ...")
+    close_brave()
+    if wait_for_brave_exit():
+        log("Brave is closed.")
+        return True
+    log("Brave did not exit cleanly; terminating it.")
+    subprocess.run(["taskkill", "/F", "/IM", "brave.exe"], capture_output=True)
+    if wait_for_brave_exit(timeout=10):
+        log("Brave is closed.")
+        return True
+    log("warning: brave.exe is still running.")
+    return False
+
+
+def finish_brave(args: argparse.Namespace) -> None:
+    """Close Brave while the script does not need it.
+
+    Called after the deploy phase of a pass (the browser then stays closed for
+    the whole hour until the codespace has to be stopped) and again after the
+    stop round. The stop round reopens Brave through ensure_brave() itself.
+    --keep-brave keeps the window open."""
+    if args.keep_brave:
+        if brave_running():
+            log("--keep-brave: leaving Brave open.")
+        return
+    shutdown_brave()
+
+
+def running_brave_profile(port: int) -> str | None:
+    """Return the --profile-directory of the browser serving this CDP port.
+
+    Renderer processes inherit --remote-debugging-port but not
+    --profile-directory, so only the main browser process is inspected."""
+    script = (
+        "Get-CimInstance Win32_Process -Filter \"Name='brave.exe'\" | "
+        "Where-Object { $_.CommandLine -and $_.CommandLine -notmatch '--type=' } | "
+        "Select-Object -ExpandProperty CommandLine"
+    )
+    try:
+        completed = subprocess.run(
+            ["powershell", "-NoProfile", "-Command", script],
+            capture_output=True, text=True, timeout=30,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    for line in completed.stdout.splitlines():
+        if f"--remote-debugging-port={port}" not in line:
+            continue
+        # subprocess quotes whole argv entries, so the flag can arrive as
+        # "profile-directory=Profile 5" (one quoted token) or unquoted.
+        match = (re.search(r'"--profile-directory=([^"]*)"', line)
+                 or re.search(r"--profile-directory=(\S+)", line))
+        if not match:
+            return "Default"
+        return match.group(1).strip()
+    return None
+
+
+def wait_for_cdp_closed(port: int, timeout: float = 20.0) -> bool:
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        if not cdp_ready(port):
+            return True
+        time.sleep(0.5)
+    return False
+
+
+def ensure_brave(port: int, profile_dir: str, exe: Path, allow_restart: bool) -> None:
+    if cdp_ready(port):
+        current = running_brave_profile(port)
+        if current and current.lower() == profile_dir.lower():
+            log(f"Brave is already running profile {current!r} on port {port}.")
+            return
+        if not allow_restart:
+            raise RuntimeError(
+                f"Brave is running profile {current or 'unknown'!r}, not {profile_dir!r}; "
+                "drop --no-restart to switch profiles."
+            )
+        log(f"Brave is on profile {current or 'unknown'!r}; restarting into {profile_dir!r} ...")
+        close_brave()
+        if not wait_for_cdp_closed(port) or not wait_for_brave_exit():
+            subprocess.run(["taskkill", "/F", "/IM", "brave.exe"], capture_output=True)
+            wait_for_cdp_closed(port, timeout=10)
+            wait_for_brave_exit(timeout=10)
+    elif brave_windows():
+        if not allow_restart:
+            raise RuntimeError(
+                "Brave is running without the DevTools port. Close it first or drop --no-restart."
+            )
+        log("Brave is running without the DevTools port; restarting it.")
+        close_brave()
+        wait_for_cdp_closed(port, timeout=10)
+        wait_for_brave_exit(timeout=10)
+    elif brave_running():
+        # A windowless instance holds the single-instance lock, so a new
+        # launch would be handed to it instead of listening on the CDP port.
+        log("A Brave process is still running; terminating it.")
+        subprocess.run(["taskkill", "/F", "/IM", "brave.exe"], capture_output=True)
+        wait_for_brave_exit(timeout=10)
+
+    log(f"Starting Brave (profile {profile_dir!r}, DevTools port {port}) ...")
+    subprocess.Popen(
+        [str(exe), f"--remote-debugging-port={port}", f"--profile-directory={profile_dir}", "about:blank"],
+        close_fds=True,
+    )
+    deadline = time.time() + 40
+    while time.time() < deadline:
+        if cdp_ready(port):
+            log("Brave is up.")
+            return
+        time.sleep(0.5)
+    raise RuntimeError("Brave did not expose the DevTools port.")
+
+
+# --------------------------------------------------------------------------- #
+# In-page helpers (injected once per document)
+# --------------------------------------------------------------------------- #
+
+HELPERS = r"""
+window.__bcs = {
+  version: 1,
+  roots: function () {
+    var out = [document];
+    var frames = document.querySelectorAll('iframe');
+    for (var i = 0; i < frames.length; i++) {
+      try { if (frames[i].contentDocument) out.push(frames[i].contentDocument); } catch (e) {}
+    }
+    return out;
+  },
+  all: function () {
+    var out = [];
+    var roots = this.roots();
+    var walk = function (root) {
+      var els;
+      try { els = root.querySelectorAll('*'); } catch (e) { return; }
+      for (var i = 0; i < els.length; i++) {
+        out.push(els[i]);
+        if (els[i].shadowRoot) walk(els[i].shadowRoot);
+      }
+    };
+    for (var r = 0; r < roots.length; r++) walk(roots[r]);
+    return out;
+  },
+  visible: function (el) {
+    var r = el.getBoundingClientRect();
+    if (r.width < 1 || r.height < 1) return false;
+    var s = window.getComputedStyle(el);
+    if (s.visibility === 'hidden' || s.display === 'none') return false;
+    if (parseFloat(s.opacity) === 0) return false;
+    return true;
+  },
+  flat: function (value) {
+    return String(value || '').replace(/\s+/g, ' ').trim().toLowerCase();
+  },
+  locate: function (needle, opts) {
+    opts = opts || {};
+    var want = this.flat(needle);
+    var els = this.all();
+    var hits = [];
+    for (var i = 0; i < els.length; i++) {
+      var el = els[i];
+      if (!this.visible(el)) continue;
+      if (opts.enabled && (el.disabled === true ||
+          el.getAttribute('aria-disabled') === 'true')) continue;
+      var aria = this.flat(el.getAttribute('aria-label') || el.getAttribute('title'));
+      var txt = this.flat(el.innerText || el.textContent);
+      var ok = opts.exact ? (aria === want || txt === want)
+                          : (aria.indexOf(want) >= 0 || txt.indexOf(want) >= 0);
+      if (!ok) continue;
+      var r = el.getBoundingClientRect();
+      hits.push({el: el, r: r, exact: (aria === want || txt === want),
+                 text: String(el.innerText || el.getAttribute('aria-label') || '').trim()});
+    }
+    if (!hits.length) return null;
+    hits.sort(function (a, b) {
+      if (a.exact !== b.exact) return a.exact ? -1 : 1;
+      if (a.text.length !== b.text.length) return a.text.length - b.text.length;
+      return a.r.width * a.r.height - b.r.width * b.r.height;
+    });
+    var hit = hits[0];
+    var r = hit.r;
+    var outside = r.top < 0 || r.bottom > window.innerHeight || r.left < 0 || r.right > window.innerWidth;
+    if (opts.scroll !== false && outside) {
+      try { hit.el.scrollIntoView({block: 'center', inline: 'center'}); } catch (e) {}
+      r = hit.el.getBoundingClientRect();
+    }
+    return {
+      x: Math.round(r.left + r.width / 2),
+      y: Math.round(r.top + r.height / 2),
+      w: Math.round(r.width), h: Math.round(r.height),
+      text: hit.text.slice(0, 120),
+      count: hits.length,
+      inView: r.top >= 0 && r.bottom <= window.innerHeight
+    };
+  },
+  inCard: function (cardText, buttonText) {
+    var wantCard = this.flat(cardText), wantButton = this.flat(buttonText);
+    var els = this.all(), best = null, bestArea = Infinity;
+    for (var i = 0; i < els.length; i++) {
+      var el = els[i];
+      if (!this.visible(el)) continue;
+      if (this.flat(el.innerText).indexOf(wantCard) < 0) continue;
+      var r = el.getBoundingClientRect();
+      var area = r.width * r.height;
+      if (area < bestArea) { best = el; bestArea = area; }
+    }
+    if (!best) return null;
+    var node = best;
+    for (var depth = 0; depth < 14 && node; depth++) {
+      var buttons = node.querySelectorAll('button, a, [role="button"]');
+      for (var j = 0; j < buttons.length; j++) {
+        var btn = buttons[j];
+        if (!this.visible(btn)) continue;
+        if (this.flat(btn.innerText || btn.getAttribute('aria-label')) === wantButton) {
+          var rr = btn.getBoundingClientRect();
+          if (rr.top < 0 || rr.bottom > window.innerHeight) {
+            try { btn.scrollIntoView({block: 'center'}); } catch (e) {}
+            rr = btn.getBoundingClientRect();
+          }
+          return {x: Math.round(rr.left + rr.width / 2), y: Math.round(rr.top + rr.height / 2)};
+        }
+      }
+      node = node.parentElement;
+    }
+    return null;
+  },
+  kebab: function (rowText) {
+    var want = this.flat(rowText);
+    // The "..." button of a codespace row has no aria-label or title in the
+    // current UI (GitHub renders it as an empty icon-only button), so it is
+    // found by geometry: the icon-only button whose card mentions the repo.
+    var bestEl = null, bestTop = Infinity;
+    var btns = document.querySelectorAll('button, summary, [role="button"]');
+    for (var i = 0; i < btns.length; i++) {
+      var btn = btns[i];
+      if (!this.visible(btn)) continue;
+      var br = btn.getBoundingClientRect();
+      if (br.width < 8 || br.width > 60 || br.height < 8 || br.height > 60) continue;
+      var aria0 = this.flat(btn.getAttribute('aria-label') || btn.getAttribute('title'));
+      if (aria0 && !/menu|more|action|option|settings/.test(aria0)) continue;
+      var node = btn, owned = false;
+      for (var d = 0; d < 8 && node; d++) {
+        var rr = node.getBoundingClientRect();
+        if (this.flat(node.innerText).indexOf(want) >= 0) {
+          owned = rr.height > 40 && rr.height < 400;
+          break;
+        }
+        node = node.parentElement;
+      }
+      if (!owned) continue;
+      if (br.top < bestTop) { bestEl = btn; bestTop = br.top; }
+    }
+
+    if (!bestEl) {
+      // Fallback for older markup: walk up from the label and trust the label.
+      var els = this.all(), card = null, cardArea = Infinity;
+      for (var k = 0; k < els.length; k++) {
+        var el = els[k];
+        if (!this.visible(el)) continue;
+        if (this.flat(el.innerText).indexOf(want) < 0) continue;
+        var r = el.getBoundingClientRect();
+        var area = r.width * r.height;
+        if (area < cardArea) { card = el; cardArea = area; }
+      }
+      if (!card) return null;
+      node = card;
+      for (var depth = 0; depth < 12 && node && !bestEl; depth++) {
+        var buttons = node.querySelectorAll('button, summary, [role="button"]');
+        for (var j = 0; j < buttons.length; j++) {
+          var b2 = buttons[j];
+          if (!this.visible(b2)) continue;
+          var aria = this.flat(b2.getAttribute('aria-label') || b2.getAttribute('title'));
+          var html = String(b2.innerHTML || '').toLowerCase();
+          if (/menu|more|action|option|kebab/.test(aria) || html.indexOf('kebab') >= 0 ||
+              html.indexOf('octicon-triangle-down') >= 0) { bestEl = b2; break; }
+        }
+        node = node.parentElement;
+      }
+    }
+    if (!bestEl) return null;
+
+    // The row is often below the fold on a short window; a click at an
+    // off-screen y would be swallowed, so bring it into view first.
+    var box = bestEl.getBoundingClientRect();
+    if (box.top < 0 || box.bottom > window.innerHeight) {
+      try { bestEl.scrollIntoView({block: 'center', inline: 'center'}); } catch (e) {}
+      box = bestEl.getBoundingClientRect();
+    }
+    return {x: Math.round(box.left + box.width / 2), y: Math.round(box.top + box.height / 2)};
+  },
+  codespaceRows: function (repoText) {
+    // One entry per codespace row: status, kebab click point and a text
+    // snippet. The kebab is the icon-only button in the right half of the
+    // row; the status is the small <p> that says Active / Stopped / ...
+    var want = this.flat(repoText);
+    var seen = [], out = [];
+    var btns = document.querySelectorAll('button, [role="button"], summary');
+    for (var i = 0; i < btns.length; i++) {
+      var btn = btns[i];
+      if (!this.visible(btn)) continue;
+      var br = btn.getBoundingClientRect();
+      if (br.width < 8 || br.width > 60 || br.height < 8 || br.height > 60) continue;
+      var aria0 = this.flat(btn.getAttribute('aria-label') || btn.getAttribute('title'));
+      if (aria0 && !/menu|more|action|option|settings/.test(aria0)) continue;
+      var node = btn, row = null;
+      for (var d = 0; d < 10 && node; d++) {
+        var rr = node.getBoundingClientRect();
+        if (this.flat(node.innerText).indexOf(want) >= 0 && rr.height >= 40 && rr.height <= 400) {
+          row = node;
+          break;
+        }
+        node = node.parentElement;
+      }
+      if (!row || seen.indexOf(row) >= 0) continue;
+      seen.push(row);
+      var r = row.getBoundingClientRect();
+      if (br.left < r.left + r.width * 0.55) continue;
+      var status = '';
+      var kids = row.querySelectorAll('p, span, div');
+      for (var m = 0; m < kids.length; m++) {
+        if (!this.visible(kids[m])) continue;
+        var t = (kids[m].innerText || '').trim();
+        if (/^(Active|Stopped|Starting|Stopping|Shutting down|Unavailable|Provisioning|Queued|Pending|Rebuilding)$/i.test(t)) {
+          status = t;
+          break;
+        }
+      }
+      out.push({
+        status: status,
+        active: /^Active$/i.test(status),
+        text: String(row.innerText || '').replace(/\s+/g, ' ').trim().slice(0, 160),
+        x: Math.round(br.left + br.width / 2),
+        y: Math.round(br.top + br.height / 2),
+        top: Math.round(r.top)
+      });
+      if (br.top < 0 || br.bottom > window.innerHeight) {
+        try { btn.scrollIntoView({block: 'center'}); } catch (e) {}
+        br = btn.getBoundingClientRect();
+        out[out.length - 1].x = Math.round(br.left + br.width / 2);
+        out[out.length - 1].y = Math.round(br.top + br.height / 2);
+      }
+    }
+    out.sort(function (a, b) { return a.top - b.top; });
+    return out;
+  },
+  dialogButton: function (text) {
+    var want = this.flat(text);
+    var dialogs = document.querySelectorAll(
+      '[role="dialog"], dialog[open], .Box-overlay, [aria-modal="true"]');
+    for (var i = 0; i < dialogs.length; i++) {
+      var dialog = dialogs[i];
+      if (!this.visible(dialog)) continue;
+      var btns = dialog.querySelectorAll('button, [role="button"]');
+      for (var j = 0; j < btns.length; j++) {
+        var btn = btns[j];
+        if (!this.visible(btn)) continue;
+        var t = this.flat(btn.innerText || btn.getAttribute('aria-label'));
+        if (t === want) {
+          var r = btn.getBoundingClientRect();
+          return {x: Math.round(r.left + r.width / 2), y: Math.round(r.top + r.height / 2)};
+        }
+      }
+    }
+    return null;
+  },
+  urls: function (pattern) {
+    var re = new RegExp(pattern, 'i');
+    var out = [], els = this.all();
+    for (var i = 0; i < els.length; i++) {
+      var href = els[i].getAttribute && els[i].getAttribute('href');
+      if (href && re.test(href) && out.indexOf(href) < 0) out.push(href);
+    }
+    var match = (document.body ? document.body.innerText : '').match(new RegExp(pattern, 'gi'));
+    if (match) { for (var k = 0; k < match.length; k++) if (out.indexOf(match[k]) < 0) out.push(match[k]); }
+    return out;
+  },
+  terminalReady: function () {
+    var area = document.querySelector('.xterm-helper-textarea');
+    return !!area;
+  },
+  portRow: function (portNumber) {
+    var rows = document.querySelectorAll('.monaco-list-row');
+    for (var i = 0; i < rows.length; i++) {
+      var row = rows[i];
+      var text = this.flat(row.innerText);
+      if (text.indexOf(String(portNumber)) < 0) continue;
+      var icon = row.querySelector('[class*="ports-forwarded"]');
+      var cls = icon ? String(icon.className) : '';
+      var urlEl = row.querySelector('[class*="localaddress"]');
+      var url = urlEl ? String(urlEl.innerText || urlEl.textContent).trim() : '';
+      if (!url) {
+        var m = String(row.innerText).match(/https:\/\/[^\s]+app\.github\.dev\/?/);
+        url = m ? m[0] : '';
+      }
+      return {
+        active: /forwarded/.test(cls) && !/without-process/.test(cls),
+        icon: cls.slice(-48),
+        url: url
+      };
+    }
+    return null;
+  },
+  focusTerminal: function (which) {
+    var areas = document.querySelectorAll('.xterm-helper-textarea');
+    if (!areas.length) return false;
+    var index = (which === undefined || which === null) ? 0
+              : (which < 0 ? areas.length - 1 : which);
+    if (!areas[index]) return false;
+    areas[index].focus();
+    return document.activeElement === areas[index];
+  },
+  pasteText: function (text) {
+    // Feed the whole block through xterm's paste handler: bracketed paste
+    // keeps the newlines in the shell's buffer instead of running each line.
+    if (!this.focusTerminal()) return false;
+    var el = document.querySelector('.xterm-helper-textarea');
+    if (!el) return false;
+    var data;
+    try {
+      data = new DataTransfer();
+      data.setData('text/plain', text);
+    } catch (e) {
+      return false;
+    }
+    var event;
+    try {
+      event = new ClipboardEvent('paste', {
+        clipboardData: data, bubbles: true, cancelable: true
+      });
+    } catch (e) {
+      return false;
+    }
+    el.dispatchEvent(event);
+    return true;
+  },
+  text: function () {
+    return (document.body ? document.body.innerText : '').slice(0, 4000);
+  }
+};
+"injected";
+"""
+
+
+def inject(page: CdpPage) -> None:
+    page.eval(HELPERS)
+
+
+# --------------------------------------------------------------------------- #
+# Generic waits / actions
+# --------------------------------------------------------------------------- #
+
+def wait_until(page: CdpPage, expression: str, timeout: float = 60.0,
+               interval: float = 0.4, what: str = ""):
+    deadline = time.time() + timeout
+    last_error = None
+    while time.time() < deadline:
+        try:
+            value = page.eval(expression)
+        except CdpError as error:
+            last_error = error
+            value = None
+        if value:
+            return value
+        time.sleep(interval)
+    raise TimeoutError(f"Timed out waiting for {what or expression} ({last_error})")
+
+
+def click_text(page: CdpPage, text: str, exact: bool | None = None, timeout: float = 15.0) -> dict:
+    """Click the best element whose label matches *text* (exact first, then contains).
+
+    The element must hold still for two consecutive measurements, otherwise a
+    menu that is still animating would make the click land on a neighbour.
+    """
+    attempts = [True, False] if exact is None else [exact]
+    last_error: Exception | None = None
+    for attempt in attempts:
+        expression = f"__bcs.locate({json.dumps(text)}, {{exact: {str(attempt).lower()}}})"
+        deadline = time.time() + (timeout if attempt else min(timeout, 5))
+        previous = None
+        hit = None
+        while time.time() < deadline:
+            try:
+                current = page.eval(expression)
+            except CdpError:
+                current = None
+            if current:
+                if previous and abs(current["x"] - previous["x"]) <= 1 \
+                        and abs(current["y"] - previous["y"]) <= 1:
+                    hit = current
+                    break
+                previous = current
+            time.sleep(0.25)
+        if not hit:
+            last_error = TimeoutError(f"no stable match for {text!r}")
+            continue
+        page.click(hit["x"], hit["y"])
+        log(f"clicked {text!r} at ({hit['x']}, {hit['y']})")
+        return hit
+    raise TimeoutError(f"could not find {text!r} ({last_error})")
+
+
+def dismiss_alerts(page: CdpPage) -> None:
+    """Accept harmless prompts (Allow / Continue / Trust / Start / ...)."""
+    labels = ["Trust Folder & Continue", "Trust folder and continue",
+              "Yes, I trust the authors",
+              "Allow", "Continue", "Yes", "OK", "Got it", "Accept", "Paste",
+              "Trust", "Start"]
+    for label in labels:
+        try:
+            hit = page.eval(f"__bcs.locate({json.dumps(label)}, {{exact: true}})")
+        except CdpError:
+            continue
+        if hit and hit.get("inView"):
+            page.click(hit["x"], hit["y"])
+            log(f"accepted prompt {label!r}")
+            time.sleep(0.4)
+
+
+# --------------------------------------------------------------------------- #
+# Steps
+# --------------------------------------------------------------------------- #
+
+def open_dashboard(port: int, url: str, keep_tabs: bool) -> tuple[CdpPage, dict]:
+    wanted = url.rstrip("/")
+    target = next(
+        (t for t in list_targets(port)
+         if t.get("type") == "page" and t.get("url", "").split("#")[0].startswith(wanted)),
+        None,
+    )
+    if target is None:
+        log(f"Opening {url} ...")
+        target = create_target(port, url)
+        reused = False
+    else:
+        log(f"{url} is already open.")
+        reused = True
+
+    page = CdpPage(target["webSocketDebuggerUrl"])
+    page.call("Runtime.enable")
+    page.call("Page.enable")
+    inject(page)
+
+    if reused:
+        # The codespace list does not refresh by itself. An old tab still
+        # shows the rows from when it was loaded, so a freshly created
+        # codespace looks missing and the script would create a duplicate.
+        log("reloading the dashboard to get fresh status ...")
+        page.call("Page.navigate", url=url)
+        time.sleep(1.0)
+
+    if not keep_tabs:
+        closed: set[str] = set()
+        for other in list_targets(port):
+            if other.get("type") == "page" and other["id"] != target["id"]:
+                log(f"closing tab {other.get('url', '')[:60]!r}")
+                close_target(port, other["id"])
+                closed.add(other["id"])
+        # Wait until those tabs are really gone. A github.dev tab that is
+        # still closing looks exactly like the editor the next step opens, and
+        # connecting to it fails with "WebSocket closed".
+        deadline = time.time() + 15
+        while closed and time.time() < deadline:
+            alive = {item.get("id") for item in list_targets(port)}
+            closed &= alive
+            if closed:
+                time.sleep(0.5)
+
+    wait_until(page, "document.readyState === 'complete'", timeout=60, what="page load")
+    wait_until(page, "document.body && document.body.innerText.length > 200", timeout=60,
+               what="dashboard content")
+    return page, target
+
+
+def open_codespace_menu(page: CdpPage, repo: str) -> bool:
+    kebab = page.eval(f"__bcs.kebab({json.dumps(repo)})")
+    if not kebab:
+        return False
+    page.click(kebab["x"], kebab["y"])
+    time.sleep(0.8)
+    return True
+
+
+def editor_target(port: int) -> dict | None:
+    """The codespace web editor tab (<codespace>.github.dev), if it exists."""
+    for target in list_targets(port):
+        url = target.get("url", "")
+        if target.get("type") != "page":
+            continue
+        if "app.github.dev" in url:
+            continue
+        if EDITOR_RE.match(url):
+            return target
+    return None
+
+
+def start_codespace_from_template(page: CdpPage, card: str, port: int,
+                                  timeout: float = 180.0) -> None:
+    """Click 'Use this template' and drive whichever screen GitHub shows.
+
+    GitHub answers the click with one of three screens, and which one appears
+    depends on the account's history for that template:
+
+      * the codespace is created straight away and opens in a new tab,
+      * a "Create codespace" form (branch / region / machine type),
+      * a "Resume codespace" page when an earlier codespace still exists but
+        is not listed on the dashboard (deleted/stopped rows).
+
+    The old code only knew the first two, so a profile whose previous
+    codespace had been deleted sat on the "Resume codespace" page until the
+    editor wait timed out. Every screen is handled here, the create button is
+    only clicked once it is enabled, and a failed resume falls back to
+    "Create a new one" instead of waiting forever.
+    """
+    deadline = time.time() + timeout
+    start_url = page.eval("location.href") or ""
+    card_clicks = 0
+    last_card_click = time.time()          # open_codespace just clicked the card
+    resume_clicked_at = 0.0
+    resume_clicks = 0
+    new_clicks = 0
+    create_clicks = 0
+    last_create_click = 0.0
+
+    while time.time() < deadline:
+        if editor_target(port):
+            log("the codespace opened in a new tab")
+            return
+
+        now = time.time()
+
+        # The "Resume codespace" screen: reuse the earlier codespace. When the
+        # resume does not take effect (its codespace was deleted), fall back
+        # to "Create a new one" after a grace period.
+        if resume_clicked_at:
+            if now - resume_clicked_at < 25:
+                time.sleep(1)
+                continue
+            resume_clicked_at = 0.0
+            resume_clicks += 1          # that attempt did not work; do not retry
+        if resume_clicks < 1 and not new_clicks and not create_clicks:
+            resume = page.eval("__bcs.locate('Resume this codespace', {exact: true})")
+            if resume:
+                page.click(resume["x"], resume["y"])
+                log("GitHub offered an earlier codespace; resuming it")
+                resume_clicked_at = time.time()
+                time.sleep(2)
+                continue
+
+        if new_clicks < 2:
+            new_one = page.eval("__bcs.locate('Create a new one', {exact: true})")
+            if new_one:
+                page.click(new_one["x"], new_one["y"])
+                new_clicks += 1
+                log("opened the 'Create a new one' form")
+                time.sleep(3)
+                continue
+
+        # The form's button stays disabled until the configuration loads, so
+        # only an enabled button is clicked. If it is still there after a
+        # while the click did not register and is repeated.
+        if create_clicks < 3 and now - last_create_click > 8:
+            create = page.eval(
+                "__bcs.locate('Create codespace', {exact: true, enabled: true})")
+            if create:
+                page.click(create["x"], create["y"])
+                create_clicks += 1
+                last_create_click = now
+                log("submitted the 'Create codespace' form")
+                time.sleep(3)
+                continue
+
+        # Still on the dashboard: the first click did not register, so click
+        # the template card again (at most twice). The URL check matters: a
+        # second click after GitHub has already created the codespace would
+        # start a second one.
+        if (card_clicks < 2 and now - last_card_click > 20
+                and page.eval("location.href") == start_url):
+            button = page.eval(
+                f"__bcs.inCard({json.dumps(card)}, 'Use this template')")
+            if button:
+                page.click(button["x"], button["y"])
+                card_clicks += 1
+                last_card_click = now
+                log(f"clicked 'Use this template' again ({card!r})")
+                time.sleep(2)
+                continue
+
+        time.sleep(1)
+
+    log("the template page did not start a codespace in time; "
+        "waiting for an editor tab anyway.")
+
+
+def wait_for_dashboard_choice(page: CdpPage, repo: str, timeout: float = 30.0) -> bool:
+    """True once the dashboard offers a codespace row for repo.
+
+    Right after the page loads, GitHub paints the list later than the rest of
+    the dashboard. Deciding "no codespace" too early creates a duplicate, so
+    the question is repeated for a short while before the template is used."""
+    deadline = time.time() + timeout
+    while True:
+        if page.eval(f"__bcs.locate({json.dumps(repo)}, {{exact: false}})"):
+            return True
+        if time.time() >= deadline:
+            return False
+        time.sleep(1.5)
+
+
+def open_existing_codespace(page: CdpPage, repo: str,
+                            timeout: float = 420.0) -> None:
+    """Open the row menu and click "Open in Browser", starting the codespace
+    first when GitHub reports it as stopped or still booting.
+
+    This used to be a fixed three-attempt loop with a 20s wait, so a healthy
+    codespace that needed longer than ~1 minute to come up (status "Starting",
+    menu without "Open in Browser") was reported as FAILED. The row status is
+    now polled instead, and a stale dashboard is reloaded now and then."""
+    dashboard_url = page.eval("location.href") or ""
+    deadline = time.time() + timeout
+    last_status = ""
+    last_reload = time.time()
+    start_clicked_at = 0.0
+    start_clicks = 0
+
+    while time.time() < deadline:
+        rows = codespace_rows(page, repo)
+        row = next((item for item in rows if item.get("status")), None)
+        status = (row or {}).get("status") or ""
+        if status and status.lower() != last_status:
+            last_status = status.lower()
+            log(f"codespace status: {status}")
+
+        if open_codespace_menu(page, repo):
+            if page.eval("__bcs.locate('Open in Browser', {exact: true})"):
+                click_text(page, "Open in Browser", exact=True, timeout=20)
+                return
+            start = page.eval("__bcs.locate('Start codespace', {exact: false})")
+            if (start and start_clicks < 3
+                    and time.time() - start_clicked_at > 60):
+                page.click(start["x"], start["y"])
+                start_clicks += 1
+                start_clicked_at = time.time()
+                log(f"starting the stopped codespace (attempt {start_clicks}) ...")
+                page.key("Escape", "Escape", 27)
+                time.sleep(5)
+                continue
+            page.key("Escape", "Escape", 27)
+            time.sleep(1.5)
+
+        # A tab that stayed open keeps showing the status from when it was
+        # loaded, and a codespace that is still shutting down cannot be
+        # started. A reload hands the fresh row status back to this loop.
+        if dashboard_url and time.time() - last_reload > 60:
+            log("reloading the dashboard for a fresh codespace status ...")
+            page.call("Page.navigate", url=dashboard_url)
+            time.sleep(2)
+            last_reload = time.time()
+            continue
+
+        time.sleep(3)
+
+    raise TimeoutError(
+        f"the codespace for {repo!r} was not ready within {timeout / 60:g} min "
+        f"(last status: {last_status or 'unknown'})")
+
+
+def open_codespace(page: CdpPage, repo: str, card: str, port: int) -> str:
+    """Return 'existing' or 'template'."""
+    if wait_for_dashboard_choice(page, repo):
+        log(f"Found an existing codespace for {repo!r}.")
+        open_existing_codespace(page, repo)
+        return "existing"
+
+    log(f"No codespace for {repo!r}; using the {card!r} template.")
+    hit = wait_until(
+        page,
+        f"__bcs.inCard({json.dumps(card)}, 'Use this template')",
+        timeout=30,
+        what=f"{card} template button",
+    )
+    page.click(hit["x"], hit["y"])
+    log("clicked 'Use this template'")
+
+    start_codespace_from_template(page, card, port)
+    return "template"
+
+
+# --------------------------------------------------------------------------- #
+# Stopping codespaces (the one-hour timer)
+# --------------------------------------------------------------------------- #
+
+def codespace_rows(page: CdpPage, repo: str) -> list[dict]:
+    return page.eval(f"__bcs.codespaceRows({json.dumps(repo)})") or []
+
+
+def stop_codespace_row(page: CdpPage, row: dict) -> bool:
+    """Open one row's kebab menu and pick 'Stop codespace'."""
+    log(f"stopping codespace {row.get('text', '')[:80]!r} ...")
+    page.key("Escape", "Escape", 27)      # close any menu left open
+    time.sleep(0.4)
+    page.click(row["x"], row["y"])
+    time.sleep(1.0)
+    item = page.eval("__bcs.locate('Stop codespace', {exact: true})")
+    if not item:
+        time.sleep(1.5)
+        item = page.eval("__bcs.locate('Stop codespace', {exact: true})")
+    if not item:
+        log("the codespace menu did not offer 'Stop codespace'.")
+        page.key("Escape", "Escape", 27)
+        return False
+    page.click(item["x"], item["y"])
+    time.sleep(1.5)
+    for label in ("Stop", "Stop codespace"):
+        confirm = page.eval(f"__bcs.dialogButton({json.dumps(label)})")
+        if confirm:
+            log("confirming the stop dialog")
+            page.click(confirm["x"], confirm["y"])
+            break
+    return True
+
+
+def stop_codespaces(page: CdpPage, repo: str, debug: bool = False) -> bool:
+    """Stop every active codespace created from repo.
+
+    Returns True when the dashboard ends up with no active codespace, either
+    because it was already stopped or because the stop button worked."""
+    for round_number in range(1, 9):
+        rows = codespace_rows(page, repo)
+        active = [row for row in rows if row.get("active")]
+        if not active:
+            log("no active codespace for this profile; nothing to stop.")
+            return True
+        log(f"{len(active)} active codespace(s) for {repo!r}.")
+        if not stop_codespace_row(page, active[0]):
+            return False
+
+        # Stopping is asynchronous: the row shows 'Shutting down' for a while.
+        deadline = time.time() + 90
+        while time.time() < deadline:
+            time.sleep(2.5)
+            remaining = [row for row in codespace_rows(page, repo) if row.get("active")]
+            if len(remaining) < len(active):
+                log("the codespace is no longer active.")
+                break
+        else:
+            log("the codespace still looks active after 90s.")
+            return False
+        if debug:
+            page.shot(f"06-stop-round{round_number}")
+
+    return not any(row.get("active") for row in codespace_rows(page, repo))
+
+
+def stop_profile_codespaces(args: argparse.Namespace, profile: bp.Profile,
+                            exe: Path, debug: bool = False) -> bool:
+    """Re-enter one profile and stop its active codespace(s)."""
+    log(f"re-entering profile {profile.name!r} to stop its codespace ...")
+    try:
+        ensure_brave(args.cdp_port, profile.directory, exe,
+                     allow_restart=not args.no_restart)
+
+        # A dashboard tab that stayed open across the run keeps showing the old
+        # status, so it is dropped and the page is opened from scratch.
+        wanted = args.url.rstrip("/")
+        for target in list_targets(args.cdp_port):
+            if (target.get("type") == "page"
+                    and target.get("url", "").split("#")[0].startswith(wanted)):
+                close_target(args.cdp_port, target["id"])
+        page, dashboard_target = open_dashboard(args.cdp_port, args.url, keep_tabs=True)
+        activate_target(args.cdp_port, dashboard_target["id"])
+        page.call("Page.bringToFront")
+        time.sleep(1.0)
+        if "Your codespaces" not in (page.eval(
+                "document.body ? document.body.innerText.slice(0, 4000) : ''") or ""):
+            log("the dashboard is not showing the codespaces list (logged out?).")
+            return False
+        if debug:
+            page.shot("06-stop-before")
+        stopped = stop_codespaces(page, args.repo, debug=debug)
+        page.shot("06-stop-codespace")
+        return stopped
+    except (CdpError, TimeoutError, RuntimeError, OSError) as error:
+        log(f"failed to stop the codespace: {error}")
+        return False
+
+
+def format_duration(seconds: float) -> str:
+    seconds = max(0, int(round(seconds)))
+    hours, rest = divmod(seconds, 3600)
+    minutes, secs = divmod(rest, 60)
+    if hours:
+        return f"{hours}h {minutes}m"
+    if minutes:
+        return f"{minutes}m {secs}s"
+    return f"{secs}s"
+
+
+def sleep_until(when: float, what: str) -> None:
+    """Block until `when`, logging the countdown every five minutes."""
+    remaining = when - time.time()
+    if remaining <= 0:
+        return
+    log(f"waiting {format_duration(remaining)} before {what} ...")
+    last_note = remaining
+    while True:
+        remaining = when - time.time()
+        if remaining <= 0:
+            return
+        if last_note - remaining >= 300:
+            log(f"  {format_duration(remaining)} left before {what}")
+            last_note = remaining
+        time.sleep(min(30.0, max(0.5, remaining)))
+
+
+EDITOR_RE = re.compile(r"^https://[a-z0-9]+(?:-[a-z0-9]+)*\.github\.dev/", re.I)
+
+
+def wait_for_editor(port: int, timeout: float = 420.0) -> dict:
+    """The web editor lives on <codespace>.github.dev; forwarded ports live on
+    <codespace>-<port>.app.github.dev, so they must not be mistaken for it."""
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        target = editor_target(port)
+        if target:
+            return target
+        time.sleep(1.0)
+    raise TimeoutError("The codespace editor never opened.")
+
+
+def restart_if_stopped(page: CdpPage, settle: float = 45.0,
+                       timeout: float = 600.0) -> None:
+    """Click "Restart codespace" when a stopped codespace was opened.
+
+    Opening a stopped codespace shows a placeholder page with a "Restart
+    codespace" button instead of the editor, so the terminal never appears.
+    This is exactly what the second pass of a loop hits, because the first
+    pass stopped that codespace on purpose. The placeholder can take a moment
+    to render, so wait for either it or a live editor before deciding."""
+    def body_text() -> str:
+        try:
+            return page.eval(
+                "document.body ? document.body.innerText.slice(0, 300) : ''") or ""
+        except CdpError:
+            return ""
+
+    deadline = time.time() + settle
+    stopped = False
+    while time.time() < deadline:
+        text = body_text()
+        if "Restart codespace" in text or "Codespace is stopped" in text:
+            stopped = True
+            break
+        if page.eval("!!document.querySelector('.xterm-helper-textarea')"):
+            return          # a live editor: nothing to restart
+        time.sleep(1.5)
+    if not stopped:
+        return
+    log("the codespace is stopped; clicking 'Restart codespace' ...")
+    hit = page.eval("__bcs.locate('Restart codespace', {exact: false})")
+    if not hit:
+        raise RuntimeError("the stopped-codespace page has no restart button")
+    page.click(hit["x"], hit["y"])
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        time.sleep(3)
+        dismiss_alerts(page)
+        text = body_text()
+        if "Codespace is stopped" not in text and "Restart codespace" not in text:
+            log("the codespace is starting ...")
+            return
+    raise TimeoutError("the codespace did not restart")
+
+
+def remote_ready(page: CdpPage, timeout: float = 300.0) -> None:
+    """Wait until the editor is really connected to the codespace.
+
+    After "Restart codespace" the workbench shell (and an empty terminal) shows
+    up seconds before the remote connection is ready; anything typed at that
+    point is lost. The file tree only appears once the remote filesystem
+    answers, so it makes a reliable readiness signal."""
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        try:
+            ready = page.eval(
+                "(() => {"
+                " const view = document.querySelector('.explorer-folders-view');"
+                " if (!view || getComputedStyle(view).display === 'none') return true;"
+                " return view.querySelectorAll('.monaco-list-row').length > 0;"
+                "})()")
+        except CdpError:
+            ready = False
+        if ready:
+            return
+        time.sleep(2.0)
+    log("the file tree did not load; continuing anyway.")
+
+
+def wait_for_terminal(page: CdpPage, timeout: float = 300.0) -> None:
+    log("waiting for the terminal ...")
+    # A first visit to a codespace shows the "Trust folder and continue"
+    # dialog, which blocks the editor until it is accepted. Keep accepting
+    # prompts while the terminal comes up instead of only once at the end.
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        dismiss_alerts(page)
+        if page.eval("!!document.querySelector('.xterm-helper-textarea')"):
+            break
+        time.sleep(1.0)
+    else:
+        raise TimeoutError("Timed out waiting for terminal (None)")
+    time.sleep(2.0)
+    remote_ready(page)
+    dismiss_alerts(page)
+    try:  # make sure the Terminal tab (not Ports/Output) is the visible one
+        click_text(page, "Terminal", exact=True, timeout=4)
+        time.sleep(0.8)
+    except TimeoutError:
+        pass
+    if not page.eval("__bcs.focusTerminal()"):
+        rect = page.eval(
+            "(() => { const s = document.querySelector('.xterm-screen');"
+            " if (!s) return null; const r = s.getBoundingClientRect();"
+            " return {x: Math.round(r.left + r.width / 2), y: Math.round(r.top + r.height / 2)}; })()"
+        )
+        if rect:
+            page.click(rect["x"], rect["y"])
+            page.eval("__bcs.focusTerminal()")
+    # break out of anything still running (e.g. a previous "docker logs -f")
+    page.call("Input.dispatchKeyEvent", type="keyDown", key="c", code="KeyC",
+              windowsVirtualKeyCode=67, modifiers=2, text="\u0003")
+    page.call("Input.dispatchKeyEvent", type="keyUp", key="c", code="KeyC",
+              windowsVirtualKeyCode=67, modifiers=2)
+    time.sleep(0.6)
+    log("terminal focused")
+
+
+def run_commands(page: CdpPage, lines: list[str], pause: float = 0.25,
+                 delay: float = 0.012) -> None:
+    """Type commands one at a time.
+
+    The small per-character delay is not cosmetic: on a freshly resumed
+    codespace the terminal echoes through a just-attached PTY that can reorder
+    or drop fast keystrokes ("docker" arriving as "docke" + "r"), so typing
+    slower is what makes these commands reliable."""
+    for line in lines:
+        page.type_text(line, delay=delay)
+        time.sleep(0.05)
+        page.enter()
+        log(f"$ {line}")
+        time.sleep(pause)
+
+
+def paste_block(page: CdpPage, text: str) -> bool:
+    """Paste a whole multi-line block into the terminal in one go.
+
+    The synthetic paste event goes through xterm's paste handler, so the shell
+    receives the heredoc as a single bracketed-paste buffer instead of one
+    Enter per line. Returns False when no terminal is focused, which makes the
+    caller fall back to typing."""
+    try:
+        return bool(page.eval(f"__bcs.pasteText({json.dumps(text)})"))
+    except CdpError as error:
+        log(f"paste failed: {error}")
+        return False
+
+
+def focus_terminal_panel(page: CdpPage) -> bool:
+    """Bring the terminal panel back to the front and focus xterm."""
+    try:
+        click_text(page, "Terminal", exact=True, timeout=4)
+        time.sleep(0.6)
+    except TimeoutError:
+        pass
+    return bool(page.eval("__bcs.focusTerminal()"))
+
+
+def editor_text(page: CdpPage) -> str:
+    """Text of the active Monaco editor, used to read the compose file back."""
+    try:
+        return page.eval(
+            "(() => {"
+            " const box = document.querySelector('.monaco-editor');"
+            " if (!box) return '';"
+            " const lines = box.querySelectorAll('.view-line');"
+            " if (lines.length) {"
+            "   return Array.from(lines).map(l => l.innerText).join('\\n');"
+            " }"
+            " const area = box.querySelector('.view-lines');"
+            " return area ? area.innerText : '';"
+            "})()") or ""
+    except CdpError:
+        return ""
+
+
+def open_file_in_editor(page: CdpPage, name: str, timeout: float = 20.0) -> bool:
+    """Open a workspace file through Ctrl+P and wait until its tab is active."""
+    page.key("p", "KeyP", 80, modifiers=2)
+    time.sleep(0.8)
+    page.type_text(name)
+    time.sleep(1.2)
+    # Enter opens the first quick-open hit. Clicking the row instead used to
+    # select the Explorer entry when the picker had not rendered yet.
+    page.enter()
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        title = page.eval(
+            "(() => { const t = document.querySelector('.tab.active');"
+            " return t ? t.innerText : ''; })()") or ""
+        if name.split("/")[-1] in title:
+            return True
+        time.sleep(0.5)
+    return False
+
+
+def verify_compose_file(page: CdpPage) -> bool | None:
+    """Read docker-compose.yml back: True/False when readable, None if not.
+
+    None means the editor text was not available (different DOM); the caller
+    then continues instead of failing a profile whose file is probably fine."""
+    opened = open_file_in_editor(page, "docker-compose.yml")
+    deadline = time.time() + 12
+    while time.time() < deadline:
+        text = editor_text(page)
+        if text.strip():
+            return all(token in text for token in COMPOSE_TOKENS)
+        time.sleep(0.5)
+    if opened:
+        log("docker-compose.yml opened but is empty.")
+        return False
+    log("could not read docker-compose.yml back from the editor.")
+    return None
+
+
+def ensure_compose_file(page: CdpPage, wait: float = 2.0) -> bool:
+    """Write docker-compose.yml in the codespace terminal and check it back.
+
+    Two writes are made on purpose. The heredoc is pasted first as one block,
+    exactly as before; a paste that arrives while a resumed codespace is still
+    attaching its terminal can be dropped or reordered. The file is then
+    written a second time from a single base64 line typed slowly, so the
+    content on disk is COMPOSE_TEXT even when the paste above was damaged.
+
+    The read-back through the editor is advisory only. The editor sometimes
+    opens the file without painting it, which made a perfectly good compose
+    file look empty and failed a profile that would have deployed. A file that
+    is really broken now stops at the port step, with docker's own error in
+    the terminal."""
+    focus_terminal_panel(page)
+    if paste_block(page, COMPOSE_HEREDOC):
+        log("$ pasted docker-compose.yml (heredoc, one block)")
+        time.sleep(0.8)
+        page.enter()
+        time.sleep(wait)
+    else:
+        log("no terminal to paste into; typing the compose file instead")
+        run_commands(page, COMPOSE_HEREDOC.splitlines())
+        time.sleep(wait)
+
+    # A paste that lost its EOF line leaves bash waiting for the heredoc; the
+    # redirect has truncated the file already, so the rewrite below is what
+    # fills it. Ctrl+C first, otherwise the base64 line would become the last
+    # line of the heredoc.
+    focus_terminal_panel(page)
+    page.key("c", "KeyC", 67, modifiers=2)
+    time.sleep(0.8)
+
+    encoded = base64.b64encode(COMPOSE_TEXT.encode("utf-8")).decode("ascii")
+    command = f"echo {encoded} | base64 -d > docker-compose.yml"
+    page.type_text(command, delay=0.01)
+    page.enter()
+    log("$ wrote docker-compose.yml from one base64 line")
+    time.sleep(wait)
+
+    state = verify_compose_file(page)
+    if state is True:
+        log("docker-compose.yml verified through the editor.")
+    elif state is False:
+        log("the editor opened docker-compose.yml without painting it; "
+            "continuing - docker reports the file itself if it is broken.")
+    else:
+        log("docker-compose.yml could not be read back; continuing.")
+    focus_terminal_panel(page)
+    return True
+
+
+def forwarded_port_status(url: str, timeout: float = 10.0) -> int | None:
+    """What GitHub's port proxy answers for a forwarded URL, without a session.
+
+    The green dot in the Ports view only means a process listens *inside* the
+    codespace. GitHub's edge proxy registers the <codespace>-<port> host a
+    little later and answers an empty 404 until then; Brave renders that as
+    "HTTP ERROR 404", which is why a freshly green port still looked broken.
+    A registered private port answers with a redirect (or the "Connecting to
+    the forwarded port..." page) instead.
+    """
+    request = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+    try:
+        with urllib.request.urlopen(request, timeout=timeout) as response:
+            return response.status
+    except urllib.error.HTTPError as error:
+        return error.code
+    except (urllib.error.URLError, OSError):
+        return None
+
+
+def wait_for_forward_route(url: str, timeout: float = 600.0) -> bool:
+    """Wait until GitHub's proxy knows the forwarded URL (no more 404)."""
+    log("waiting for GitHub to route the forwarded URL ...")
+    deadline = time.time() + timeout
+    status = None
+    while time.time() < deadline:
+        status = forwarded_port_status(url)
+        if status is not None and status != 404:
+            log(f"the forwarded URL is routed (HTTP {status}).")
+            return True
+        time.sleep(5.0)
+    log(f"GitHub still does not route {url} (last HTTP {status}); opening it anyway.")
+    return False
+
+
+def interrupt_terminal(page: CdpPage) -> None:
+    """Send Ctrl+C before typing, to leave any still-running command.
+
+    `docker logs -f debian_gui` is the last command of a run and keeps the
+    terminal busy. On a second pass (--loops, or just running the script again)
+    everything typed would go to that logger instead of the shell, so the
+    compose commands would silently not run."""
+    try:
+        if page.eval("__bcs.focusTerminal()"):
+            page.key("c", "KeyC", 67, modifiers=2)   # modifiers=2 -> Ctrl
+            time.sleep(0.6)
+            log("sent Ctrl+C to the terminal")
+    except CdpError as error:
+        log(f"could not interrupt the terminal: {error}")
+
+
+def forwarded_url_for(port: int, port_number: int) -> str | None:
+    """Build the public URL of a forwarded port from the codespace name.
+
+    The Ports view shows the same address, but the host is fully determined by
+    the codespace and the port number (<codespace>-<port>.app.github.dev), so
+    it can be built when the row is missing or its address cell is empty."""
+    target = editor_target(port)
+    host = urlparse((target or {}).get("url", "")).hostname or ""
+    if not host.endswith(".github.dev"):
+        return None
+    name = host[: -len(".github.dev")]
+    if not name or not re.fullmatch(r"[a-z0-9][a-z0-9-]*", name):
+        return None
+    return f"https://{name}-{port_number}.app.github.dev/"
+
+
+def open_forwarded_port(page: CdpPage, port_number: int, port: int,
+                        timeout: float = 300.0) -> str | None:
+    log("opening the Ports view ...")
+    try:
+        click_text(page, "Ports", exact=True, timeout=5)
+    except TimeoutError:
+        log("Ports tab not visible; using the command palette.")
+        page.call("Input.dispatchKeyEvent", type="keyDown", key="P", code="KeyP",
+                  windowsVirtualKeyCode=80, modifiers=2 | 8)
+        page.call("Input.dispatchKeyEvent", type="keyUp", key="P", code="KeyP", windowsVirtualKeyCode=80,
+                  modifiers=2 | 8)
+        time.sleep(0.8)
+        page.type_text("Focus on Ports View")
+        time.sleep(0.6)
+        page.enter()
+        time.sleep(1.5)
+
+    # The row in the Ports view is only a hint: on a resumed codespace it can
+    # show up late, or keep its grey dot while the port is already served. The
+    # public URL is therefore also probed directly, which is what decides
+    # whether the run moves on.
+    fallback = forwarded_url_for(port, port_number)
+    if fallback:
+        log(f"the forwarded URL is {fallback}")
+
+    log(f"waiting up to {int(round(timeout / 60))} min for port {port_number} "
+        f"to become active (green dot); status check every "
+        f"{int(PORT_STATUS_INTERVAL)}s ...")
+    deadline = time.time() + timeout
+    started = time.time()
+    row = None
+    url = ""
+    last_status = 0.0
+    last_probe = 0.0
+    while time.time() < deadline:
+        try:
+            row = page.eval(f"__bcs.portRow({port_number})")
+        except CdpError:
+            row = None
+        url = (row or {}).get("url") or ""
+        active = bool(row and row.get("active") and url)
+
+        now = time.time()
+        if not active and fallback and now - last_probe >= PORT_PROBE_INTERVAL:
+            last_probe = now
+            status = forwarded_port_status(fallback)
+            if status is not None and status != 404:
+                log(f"port {port_number} answers HTTP {status} at {fallback}")
+                active, url = True, fallback
+
+        if active:
+            log(f"port {port_number} is active after "
+                f"{format_duration(time.time() - started)}: {url}")
+            # The green dot is local. GitHub's proxy can still answer 404 for
+            # a couple of minutes after a codespace resumes, so make sure the
+            # URL is routed before the tab is opened.
+            wait_for_forward_route(url, timeout=max(60.0, deadline - time.time()))
+            try:
+                create_target(port, url)
+                log(f"opened {url} in a new tab")
+            except Exception as error:      # noqa: BLE001 - report, not crash
+                log(f"could not open {url} in a new tab: {error}")
+            return url
+
+        # The dot is read on every poll, so a port that turns green between two
+        # status checks is used straight away instead of after the next one.
+        if now - last_status >= PORT_STATUS_INTERVAL:
+            last_status = now
+            dismiss_alerts(page)
+            left = max(0, int(round(deadline - now)))
+            state = (row or {}).get("icon") or "not listed yet"
+            log(f"port {port_number} still not active ({state}), "
+                f"{left // 60}m {left % 60:02d}s left")
+        time.sleep(PORT_POLL_INTERVAL)
+
+    if url:
+        log(f"port {port_number} never turned green ({row.get('icon')}); opening it anyway.")
+        create_target(port, url)
+        return url
+    if fallback:
+        log(f"port {port_number} never answered at {fallback}; opening it anyway.")
+        create_target(port, fallback)
+        return fallback
+    log(f"port {port_number} never appeared in the Ports view.")
+    return None
+
+
+def wait_for_app(url: str, port: int, timeout: float = 600.0) -> bool:
+    """The forwarded port turns green as soon as the container listens, but the
+    app inside it (webtop) needs a while longer and answers 502 meanwhile.
+    Reload the tab until it serves real content.
+
+    GitHub's proxy also answers an empty 404 for a while after a codespace is
+    resumed; Brave shows that as "HTTP ERROR 404" on a chrome-error page. Such
+    a page is navigated again rather than reloaded, and the wait is long
+    enough for the proxy to catch up."""
+    log("waiting for the forwarded app to come up ...")
+    host = urlparse(url).hostname or ""
+    marker = host.split(".")[0]  # e.g. "name-6080"
+    deadline = time.time() + timeout
+    target = None
+    while time.time() < deadline:
+        target = next(
+            (t for t in list_targets(port)
+             if t.get("type") == "page" and marker in t.get("url", "")),
+            None,
+        )
+        if target:
+            break
+        time.sleep(1.0)
+    if target is None:
+        log("the forwarded tab disappeared.")
+        return False
+
+    page = CdpPage(target["webSocketDebuggerUrl"])
+    page.call("Runtime.enable")
+    page.call("Page.enable")
+    last = ""
+    attempt = 0
+    last_navigate = time.time()
+    while time.time() < deadline:
+        attempt += 1
+        try:
+            state = page.eval(
+                "({host: location.host, "
+                " text: (document.body ? document.body.innerText.slice(0, 400) : '')})"
+            ) or {}
+        except CdpError:
+            state = {}
+        text = (state.get("text") or "").strip()
+        last = text
+        same_host = marker in (state.get("host") or "")
+        broken = ("HTTP ERROR" in text or "isn't working" in text or "isn\u2019t working" in text
+                  or "Error forwarding port" in text
+                  or "502" in text[:80] or "503" in text[:80])
+        if same_host and text and not broken:
+            log("the forwarded app is up.")
+            return True
+        # Navigate again only for a real error page, or when the tab has shown
+        # nothing for a long time. The port handshake starts with an empty
+        # "Connecting to the forwarded port..." page; navigating during it
+        # restarts the handshake, so the app would never finish loading.
+        if broken or time.time() - last_navigate > 60:
+            try:
+                page.call("Page.navigate", url=url)
+            except CdpError:
+                pass
+            last_navigate = time.time()
+        if attempt == 1 or attempt % 10 == 0:
+            first = text.splitlines()[0][:70] if text else "no content yet"
+            log(f"not up yet: {first!r}")
+        time.sleep(3.0)
+    log(f"the forwarded app did not come up in time (last: {last[:80]!r}).")
+    return False
+
+
+# --------------------------------------------------------------------------- #
+# webtop: open a terminal on the forwarded Linux desktop and run the commands
+# --------------------------------------------------------------------------- #
+#
+# The forwarded port is a noVNC client for the XFCE desktop that runs inside
+# the container. It has no usable DOM: mouse and key events are forwarded to
+# the remote X server, so the desktop is driven the way a user would drive it -
+# open a terminal with Ctrl+Alt+T and type into it.
+
+def webtop_target(port: int, url: str) -> dict | None:
+    marker = (urlparse(url).hostname or "").split(".")[0]
+    return next(
+        (t for t in list_targets(port)
+         if t.get("type") == "page" and marker and marker in t.get("url", "")),
+        None,
+    )
+
+
+WEBTOP_STATE_JS = r"""(() => {
+  var v = document.querySelector('video');
+  var c = window.stream_client || {};
+  var body = document.body ? document.body.innerText : '';
+  return {
+    app: !!document.getElementById('videoCanvas'),
+    conn: String(c.connection || ''),
+    vw: v ? v.videoWidth : 0,
+    rs: v ? v.readyState : 0,
+    paused: v ? v.paused : true,
+    t: v ? v.currentTime : 0,
+    text: body.replace(/\s+/g, ' ').slice(0, 200)
+  };
+})()"""
+
+
+def wait_for_webtop(page: CdpPage, timeout: float = 300.0) -> bool:
+    """Wait until the remote desktop is on screen and the video is running.
+
+    The forwarded URL answers long before the container has finished booting:
+    first a GitHub interstitial, then the Selkies shell with a blank video.
+    Keys sent during that window are dropped, which is why the terminal is
+    opened only after the video element is really playing frames.
+    """
+    log("waiting for the webtop desktop to stream ...")
+    deadline = time.time() + timeout
+    last_reload = time.time()
+    first = None
+    while time.time() < deadline:
+        try:
+            state = page.eval(WEBTOP_STATE_JS) or {}
+        except CdpError:
+            state = {}
+        text = state.get("text") or ""
+        playing = (state.get("conn") == "ok" and state.get("vw")
+                   and state.get("rs", 0) >= 2 and not state.get("paused")
+                   and state.get("t", 0) > 0)
+        if state.get("conn") == "ok" and state.get("paused"):
+            # Autoplay can be held back until the page has seen interaction.
+            page.eval("(() => { var v = document.querySelector('video');"
+                      " if (v && v.paused) { v.muted = true; var p = v.play();"
+                      " if (p && p.catch) p.catch(function () {}); } return true; })()")
+        if playing:
+            if first is None:
+                first = time.time()
+            elif time.time() - first >= 1.5:
+                log("the webtop desktop is up.")
+                return True
+        else:
+            first = None
+            stale = time.time() - last_reload
+            if "Error forwarding port" in text or stale > 25:
+                log("the desktop is not streaming yet; reloading the tab ...")
+                try:
+                    page.call("Page.reload", ignoreCache=False)
+                except CdpError:
+                    pass
+                last_reload = time.time()
+                time.sleep(4.0)
+                continue
+        time.sleep(1.0)
+    log("the webtop desktop did not start streaming in time.")
+    return False
+
+
+def webtop_frame(page: CdpPage) -> str:
+    """Small JPEG fingerprint of what is on screen, used to detect reactions."""
+    try:
+        return page.call("Page.captureScreenshot", format="jpeg", quality=40).get("data") or ""
+    except CdpError:
+        return ""
+
+
+def open_webtop_terminal(page: CdpPage) -> bool:
+    """Open a terminal window and verify that something actually appeared."""
+    before = webtop_frame(page)
+    for _attempt in range(3):
+        vnc_ctrl_alt_t(page)
+        time.sleep(3.0)
+        after = webtop_frame(page)
+        if after and after != before:
+            return True
+        log("no terminal window yet; repeating Ctrl+Alt+T ...")
+    return False
+
+
+def focus_webtop(page: CdpPage) -> None:
+    """Activate the tab and give the keyboard to the VNC overlay input.
+
+    A background tab is throttled and its hidden input never receives the
+    synthetic keys, so typing would silently disappear."""
+    page.call("Page.bringToFront")
+    deadline = time.time() + 10
+    while time.time() < deadline:
+        if page.eval("document.visibilityState") == "visible":
+            break
+        time.sleep(0.25)
+    page.eval(
+        "(() => { var el = document.getElementById('overlayInput');"
+        " if (el) { el.value = ''; el.focus(); }"
+        " return document.activeElement ? document.activeElement.id : null; })()"
+    )
+    time.sleep(0.3)
+
+
+def vnc_type(page: CdpPage, text: str, delay: float = 0.03) -> None:
+    """Type one character at a time.
+
+    noVNC turns the event's text into an X keysym, so shifted characters
+    ("/", ":", "_", uppercase letters) need no explicit modifier."""
+    for char in text:
+        vk = ord(char.upper()) if char.isalpha() else 0
+        page.call("Input.dispatchKeyEvent", type="keyDown", key=char, code="",
+                  windowsVirtualKeyCode=vk, text=char, unmodifiedText=char)
+        page.call("Input.dispatchKeyEvent", type="keyUp", key=char, code="",
+                  windowsVirtualKeyCode=vk)
+        time.sleep(delay)
+
+
+def vnc_enter(page: CdpPage) -> None:
+    page.call("Input.dispatchKeyEvent", type="keyDown", key="Enter", code="Enter",
+              windowsVirtualKeyCode=13, text="\r")
+    page.call("Input.dispatchKeyEvent", type="keyUp", key="Enter", code="Enter",
+              windowsVirtualKeyCode=13)
+
+
+def vnc_ctrl_alt_t(page: CdpPage) -> None:
+    """Ctrl+Alt+T is the XFCE shortcut for a new terminal window.
+
+    The window manager gives the new window the keyboard, so no click follows:
+    clicking is worse here, because the window geometry depends on the session
+    (a fresh desktop puts it top left, later ones cascade) and a click that
+    misses it moves the focus to the desktop."""
+    page.call("Input.dispatchKeyEvent", type="keyDown", key="Control", code="ControlLeft",
+              windowsVirtualKeyCode=17, modifiers=2)
+    page.call("Input.dispatchKeyEvent", type="keyDown", key="Alt", code="AltLeft",
+              windowsVirtualKeyCode=18, modifiers=1 | 2)
+    page.call("Input.dispatchKeyEvent", type="keyDown", key="t", code="KeyT",
+              windowsVirtualKeyCode=84, modifiers=1 | 2, text="t")
+    page.call("Input.dispatchKeyEvent", type="keyUp", key="t", code="KeyT",
+              windowsVirtualKeyCode=84, modifiers=1 | 2)
+    page.call("Input.dispatchKeyEvent", type="keyUp", key="Alt", code="AltLeft",
+              windowsVirtualKeyCode=18, modifiers=2)
+    page.call("Input.dispatchKeyEvent", type="keyUp", key="Control", code="ControlLeft",
+              windowsVirtualKeyCode=17)
+
+
+def webtop_run(page: CdpPage, lines: list[str], pause: float = 0.4) -> bool:
+    """Type the lines; False as soon as one of them visibly did nothing."""
+    for line in lines:
+        before = webtop_frame(page)
+        log(f"webtop $ {line}")
+        vnc_type(page, line)
+        time.sleep(0.2)
+        vnc_enter(page)
+        time.sleep(pause)
+        after = webtop_frame(page)
+        if after and after == before:
+            log(f"the terminal did not react to {line!r}")
+            return False
+    return True
+
+
+def webtop_clone_and_deploy(port: int, url: str, clone_url: str, deploy_cmd: str,
+                            debug: bool = False) -> bool:
+    """Clone the repository inside the webtop container and start the deploy.
+
+    This runs on the Linux desktop that the forwarded port serves, not in the
+    codespace terminal: the container has its own filesystem and its own
+    docker/network view."""
+    folder = clone_url.rstrip("/").rsplit("/", 1)[-1]
+    if folder.endswith(".git"):
+        folder = folder[:-4]
+
+    target = webtop_target(port, url)
+    if target is None:
+        log("the webtop tab disappeared.")
+        return False
+
+    activate_target(port, target["id"])
+    time.sleep(1.0)
+    page = CdpPage(target["webSocketDebuggerUrl"])
+    page.call("Runtime.enable")
+    page.call("Page.enable")
+
+    # The GUI has to be up before a key can reach it; wait_for_app only knows
+    # that the proxy stopped failing, which happens much earlier.
+    if not wait_for_webtop(page):
+        return False
+
+    for attempt in (1, 2):
+        focus_webtop(page)
+        log("opening a terminal on the webtop desktop (Ctrl+Alt+T) ...")
+        if not open_webtop_terminal(page):
+            log("the desktop did not react to Ctrl+Alt+T; waiting again ...")
+            if attempt == 1 and wait_for_webtop(page, timeout=120):
+                continue
+            log("no terminal window could be opened on the desktop.")
+            return False
+        if debug and attempt == 1:
+            page.shot("05-webtop-terminal")
+
+        ok = webtop_run(page, [f"git clone {clone_url}"], pause=3.0)
+        if ok:
+            time.sleep(2.0)            # let the clone finish before typing on
+            if debug and attempt == 1:
+                page.shot("05-webtop-clone")
+            ok = webtop_run(page, [f"cd {folder}"], pause=0.6)
+        if ok and deploy_cmd:
+            ok = webtop_run(page, [deploy_cmd], pause=2.0)
+            if ok:
+                time.sleep(10.0)       # miner banner + first log lines
+        if ok:
+            page.shot("05-webtop-deploy")
+            return True
+        log("the terminal did not take the commands; retrying once ...")
+        time.sleep(2.0)
+    return False
+
+
+# --------------------------------------------------------------------------- #
+# Profile selection
+# --------------------------------------------------------------------------- #
+
+def numbered_profiles(profiles: list[bp.Profile]) -> dict[int, bp.Profile]:
+    """Map the numbered daily profiles: name "1" -> 1, "2" -> 2, ..."""
+    return {int(p.name.strip()): p for p in profiles if p.name.strip().isdigit()}
+
+
+def resolve_profile_number(profiles: list[bp.Profile], number: int) -> bp.Profile | None:
+    """Map a profile number to a profile.
+
+    The daily profiles are literally named "1", "2", ...; when such names
+    exist they are authoritative, so a count of 7 means the profile named "7"
+    and never silently the seventh entry of Brave's profile list. Only when no
+    numbered profile exists does the number mean the 1-based position."""
+    numbered = numbered_profiles(profiles)
+    if numbered:
+        return numbered.get(number)
+    index = number - 1
+    if 0 <= index < len(profiles):
+        return profiles[index]
+    return None
+
+
+def unique_profiles(profiles: list[bp.Profile]) -> list[bp.Profile]:
+    seen: set[str] = set()
+    result: list[bp.Profile] = []
+    for profile in profiles:
+        if profile.directory in seen:
+            continue
+        seen.add(profile.directory)
+        result.append(profile)
+    return result
+
+
+def choose_profiles(spec: str, profiles: list[bp.Profile]) -> list[bp.Profile]:
+    """Expand --profiles into the list of profiles to run, in order.
+
+    Accepted forms:
+        "3"        the first three profiles (names "1", "2", "3")
+        "1-4"      profiles 1 through 4
+        "1,2,4"    an explicit list; each item is a name, folder or index
+        "all"      every profile Brave knows about
+    """
+    spec = spec.strip()
+    if not spec:
+        return []
+    if spec.lower() == "all":
+        return unique_profiles(list(profiles))
+
+    range_match = re.fullmatch(r"(\d+)\s*-\s*(\d+)", spec)
+    if range_match:
+        start, end = sorted((int(range_match.group(1)), int(range_match.group(2))))
+        numbers = range(start, end + 1)
+    elif re.fullmatch(r"\d+", spec):
+        numbers = range(1, int(spec) + 1)
+    else:
+        numbers = None
+
+    if numbers is not None:
+        chosen: list[bp.Profile] = []
+        for number in numbers:
+            profile = resolve_profile_number(profiles, number)
+            if profile is None:
+                available = sorted(numbered_profiles(profiles))
+                have = ", ".join(str(n) for n in available) or "none"
+                raise ValueError(
+                    f"profile {number} does not exist "
+                    f"(numbered profiles: {have})"
+                )
+            chosen.append(profile)
+        return unique_profiles(chosen)
+
+    chosen = []
+    for token in spec.split(","):
+        token = token.strip()
+        if not token:
+            continue
+        if token.isdigit():
+            profile = resolve_profile_number(profiles, int(token))
+        else:
+            profile = bp.resolve_profile(profiles, token)
+        if profile is None:
+            raise ValueError(f"no Brave profile matches {token!r}")
+        chosen.append(profile)
+    return unique_profiles(chosen)
+
+
+def daily_profile_count(profiles: list[bp.Profile]) -> int:
+    """How many numbered daily profiles Brave has ("1", "2", ...).
+
+    The daily profiles are the ones whose display name is a bare number, so
+    adding a profile named "7" raises the default count to 7 without touching
+    this file. Falls back to every profile when no numbered one exists."""
+    numbered = [p for p in profiles if p.name.strip().isdigit()]
+    return len(numbered) or len(profiles)
+
+
+def ask_profile_spec(profiles: list[bp.Profile]) -> str | None:
+    """Ask how many profiles to run, with Enter meaning 'all daily profiles'.
+
+    Accepts everything choose_profiles() understands: a count ("6"), a range
+    ("1-4"), a list ("2,5") or "all". Returns the answer, or None when the
+    question could not be asked (no console)."""
+    default = daily_profile_count(profiles)
+    if default <= 0:
+        return None
+    default_spec = str(default)
+
+    print()
+    print("Brave profiles:")
+    for index, profile in enumerate(profiles, 1):
+        print(f"  {index}. {profile.name!r} -> {profile.directory}")
+    print()
+    print(f"How many profiles should run?  Type a count ({default_spec}), a range "
+          f"(1-4), a list (2,5) or 'all'.")
+    while True:
+        try:
+            answer = input(f"Profile count [Enter = {default_spec}]: ").strip()
+        except (EOFError, KeyboardInterrupt):
+            print()
+            return default_spec
+        if not answer:
+            return default_spec
+        try:
+            chosen = choose_profiles(answer, profiles)
+        except ValueError as error:
+            print(f"  {error}; try again.")
+            continue
+        if not chosen:
+            print("  no profiles selected; try again.")
+            continue
+        return answer
+
+
+def ask_loop_count(default: int = 1) -> int:
+    """Ask how many times the whole pipeline should run.
+
+    Enter keeps the old behaviour (one pass). The answer is a plain positive
+    integer; anything else re-asks instead of guessing."""
+    while True:
+        try:
+            answer = input(f"Loop count [Enter = {default}]: ").strip()
+        except (EOFError, KeyboardInterrupt):
+            print()
+            return default
+        if not answer:
+            return default
+        try:
+            count = int(answer)
+        except ValueError:
+            print("  enter a whole number, e.g. 3.")
+            continue
+        if count < 1:
+            print("  the loop count must be at least 1.")
+            continue
+        return count
+
+
+def parse_sleep_range(text: str) -> tuple[float, float]:
+    """Parse a pause between passes: "5-10" (minutes) or a single "7".
+
+    Returns (low, high) in minutes, low <= high. Raises ValueError on junk."""
+    spec = str(text).strip().lower().replace(" ", "")
+    if not spec:
+        raise ValueError("empty")
+    try:
+        if "-" in spec:
+            low, high = spec.split("-", 1)
+            lo, hi = float(low), float(high)
+        else:
+            lo = hi = float(spec)
+    except ValueError as error:
+        raise ValueError(f"not a number: {text!r}") from error
+    if lo < 0 or hi < 0:
+        raise ValueError("negative")
+    return (lo, hi) if lo <= hi else (hi, lo)
+
+
+# --------------------------------------------------------------------------- #
+# One full run per profile
+# --------------------------------------------------------------------------- #
+
+def diagnose_page(page: CdpPage | None, name: str = "99-failed") -> None:
+    """Log where the browser is and save a screenshot of the failure.
+
+    Without this a FAILED profile left nothing but a one-line reason on the
+    console, which is gone as soon as the window is closed."""
+    if page is None:
+        return
+    try:
+        log(f"page: {str(page.eval('location.href') or '')[:160]}")
+    except (CdpError, OSError, RuntimeError):
+        pass
+    try:
+        page.shot(name)
+    except (CdpError, OSError, RuntimeError):
+        pass
+
+
+def run_one_profile(args: argparse.Namespace, profile: bp.Profile,
+                    exe: Path) -> tuple[int, float | None]:
+    """Run dashboard -> codespace -> docker -> port -> webtop for one profile.
+
+    Returns (exit code, time the codespace was entered). The timestamp is used
+    later to stop that codespace one hour after the deploy. --stop-after
+    truncates every profile at that step. A failure is logged together with the
+    step it happened in and a screenshot of the page, and the batch moves on."""
+    entered_at: float | None = None
+    page: CdpPage | None = None
+    stage = "launching Brave"
+    try:
+        ensure_brave(args.cdp_port, profile.directory, exe,
+                     allow_restart=not args.no_restart)
+
+        stage = "opening the dashboard"
+        page, dashboard_target = open_dashboard(args.cdp_port, args.url, args.keep_tabs)
+        if args.debug:
+            page.shot("01-dashboard")
+        if args.stop_after == "dashboard":
+            log("stopping after the dashboard step.")
+            return 0, entered_at
+
+        stage = "opening the codespace"
+        mode = open_codespace(page, args.repo, args.card, args.cdp_port)
+        entered_at = time.time()       # the one-hour timer starts here
+        if args.debug:
+            page.shot("02-codespace")
+        if args.stop_after == "codespace":
+            log(f"stopping after the codespace step ({mode}).")
+            return 0, entered_at
+
+        stage = "finding the editor tab"
+        editor = wait_for_editor(args.cdp_port)
+        log(f"editor: {editor['url'][:100]}")
+        page = None
+        for attempt in range(1, 4):
+            try:
+                activate_target(args.cdp_port, editor["id"])
+                page = CdpPage(editor["webSocketDebuggerUrl"])
+                page.call("Runtime.enable")
+                page.call("Page.enable")
+                inject(page)
+                restart_if_stopped(page)
+                stage = "waiting for the terminal"
+                wait_for_terminal(page)
+                stage = "typing in the terminal"
+                break
+            except CdpError as error:
+                # The tab navigated away or was closed while connecting; look
+                # for the editor tab again instead of failing the profile.
+                log(f"the editor tab closed ({error}); looking for it again ...")
+                page = None
+                stage = "finding the editor tab again"
+                time.sleep(2)
+                editor = wait_for_editor(args.cdp_port, timeout=120)
+                log(f"editor: {editor['url'][:100]}")
+        if page is None:
+            raise RuntimeError("the codespace editor kept closing")
+        interrupt_terminal(page)
+        if args.debug:
+            page.shot("03-terminal")
+
+        # The compose file is written on every run, so a codespace whose first
+        # run was interrupted still gets the file before "docker compose down"
+        # reads it. The write is verified through the editor: a paste that is
+        # damaged on the way to a freshly resumed terminal otherwise leaves an
+        # empty file behind and docker only says "empty compose file".
+        if not ensure_compose_file(page):
+            diagnose_page(page, "90-compose-failed")
+            return 1, entered_at
+        run_commands(page, DOCKER_COMMANDS)
+        if args.stop_after == "terminal":
+            log("stopping after the terminal step.")
+            return 0, entered_at
+
+        # A brand-new template has to download the webtop image (~900 MB)
+        # before the container exists, so its forwarded port can take many
+        # minutes to appear. A resumed codespace is quicker, but GitHub's port
+        # proxy still needs a minute or two after the dot turns green.
+        if mode == "template":
+            log("first run: docker is downloading the webtop image (~900 MB); "
+                "waiting for the container to come up ...")
+            port_timeout = 900.0
+        else:
+            port_timeout = 600.0
+        time.sleep(3)
+        stage = f"waiting for forwarded port {args.port}"
+        url = open_forwarded_port(page, args.port, args.cdp_port, timeout=port_timeout)
+        if args.debug:
+            page.shot("04-ports")
+        if not url:
+            log("done, but the forwarded port was not found.")
+            return 1, entered_at
+        stage = "waiting for the webtop to answer"
+        ready = wait_for_app(url, args.cdp_port, timeout=port_timeout)
+        if not ready:
+            log("the forwarded app did not answer.")
+            return 1, entered_at
+        if args.stop_after == "port":
+            log("stopping after the port step.")
+            return 0, entered_at
+
+        stage = "cloning and deploying inside the webtop"
+        if args.clone:
+            if not webtop_clone_and_deploy(args.cdp_port, url, args.clone, args.deploy,
+                                           debug=args.debug):
+                log("the webtop terminal step failed.")
+                return 1, entered_at
+            log(f"cloned {args.clone} inside the webtop")
+            if args.deploy:
+                log(f"started: {args.deploy}")
+
+        log(f"done - {url}")
+        return 0, entered_at
+    except (CdpError, TimeoutError, RuntimeError, OSError) as error:
+        log(f"failed while {stage}: {error}")
+        diagnose_page(page)
+        return 1, entered_at
+
+
+# --------------------------------------------------------------------------- #
+# Entry point
+# --------------------------------------------------------------------------- #
+
+def begin_profile(profile: bp.Profile, position: int, total: int,
+                  loop_index: int | None = None, loop_total: int = 1) -> None:
+    """Set the log/screenshot prefixes for one profile in a batch."""
+    global LOG_PREFIX, SHOT_SUBDIR
+    shot = "profile-" + re.sub(
+        r"[^A-Za-z0-9._-]+", "-", profile.name).strip("-")
+    in_loop = loop_index is not None and loop_total > 1
+    if in_loop:
+        # Keep every loop's screenshots instead of overwriting the last run.
+        shot = f"loop-{loop_index}/{shot}"
+    if total > 1 or in_loop:
+        prefix = ""
+        if in_loop:
+            prefix += f"[loop {loop_index}/{loop_total}] "
+        if total > 1:
+            prefix += f"[{position}/{total}] "
+        LOG_PREFIX = prefix
+        SHOT_SUBDIR = shot
+        log(f"profile {profile.name!r} -> {profile.directory} "
+            f"(screenshots: shots/{SHOT_SUBDIR}/)")
+    else:
+        LOG_PREFIX = ""
+        SHOT_SUBDIR = None
+        log(f"profile {profile.name!r} -> {profile.directory}")
+
+
+def main(argv: list[str] | None = None) -> int:
+    global LOG_PREFIX, SHOT_SUBDIR
+
+    parser = argparse.ArgumentParser(
+        description="Brave + GitHub Codespaces + webtop automation.",
+        formatter_class=argparse.ArgumentDefaultsHelpFormatter,
+    )
+    parser.add_argument("--profile", default=None,
+                        help="run only this Brave profile (name, folder or 1-based index)")
+    parser.add_argument("--profiles", default=None,
+                        help="run several profiles: 'N' = profiles 1-N, '1-4' = range, "
+                             "'1,3' = list, 'all' = every profile "
+                             "(without --profile/--profiles the script asks for a count)")
+    parser.add_argument("--loops", type=int, default=None,
+                        help="run the whole pipeline this many times in a row "
+                             "(without it the script asks; Enter = 1)")
+    parser.add_argument("--loop-sleep", default="7-20", metavar="MIN-MAX",
+                        help="random pause in minutes between two passes "
+                             "(a single number means a fixed pause, 0 = none)")
+    parser.add_argument("--url", default=DEFAULT_URL, help="dashboard URL")
+    parser.add_argument("--repo", default=DEFAULT_REPO, help="repository of the codespace to open")
+    parser.add_argument("--card", default=DEFAULT_CARD, help="template card to use when none exists")
+    parser.add_argument("--port", type=int, default=6080, help="forwarded port to open")
+    parser.add_argument("--cdp-port", type=int, default=9222, help="DevTools port")
+    parser.add_argument("--keep-tabs", action="store_true", help="do not close the other tabs")
+    parser.add_argument("--no-restart", action="store_true", help="never restart a running Brave")
+    parser.add_argument("--keep-brave", action="store_true",
+                        help="leave Brave open when the run finishes")
+    parser.add_argument("--debug", action="store_true", help="save a screenshot after every step")
+    parser.add_argument("--clone", default=DEFAULT_CLONE,
+                        help="repository to clone inside the webtop (empty to skip)")
+    parser.add_argument("--deploy", default=DEFAULT_DEPLOY,
+                        help="command to run inside the cloned repo (empty to skip)")
+    parser.add_argument("--stop-after", choices=["dashboard", "codespace", "terminal", "port", "deploy"],
+                        help="stop early (useful while tuning)")
+    parser.add_argument("--retries", type=int, default=1,
+                        help="retry a failed profile this many times before it is "
+                             "reported as FAILED")
+    parser.add_argument("--retry-delay", type=float, default=20.0,
+                        help="seconds to wait before a retry starts")
+    parser.add_argument("--stop-delay", type=float, default=60.0,
+                        help="minutes after entering a codespace before it is stopped")
+    parser.add_argument("--no-stop", action="store_true",
+                        help="leave the codespaces running (skip the one-hour stop)")
+    parser.add_argument("--stop-only", action="store_true",
+                        help="skip the deploy pipeline and stop the selected codespaces now")
+    args = parser.parse_args(argv)
+    if args.stop_delay < 0:
+        parser.error("--stop-delay cannot be negative")
+    if args.retries < 0:
+        parser.error("--retries cannot be negative")
+    if args.retry_delay < 0:
+        parser.error("--retry-delay cannot be negative")
+    try:
+        loop_sleep_min, loop_sleep_max = parse_sleep_range(args.loop_sleep)
+    except ValueError:
+        parser.error(f"--loop-sleep must be minutes like 5-10 "
+                     f"(got {args.loop_sleep!r})")
+
+    start_log()
+    if LOG_FILE is not None:
+        log(f"log file: {LOG_FILE}")
+
+    bp.enable_dpi_awareness()
+
+    exe = bp.find_brave_exe()
+    if exe is None:
+        log("brave.exe not found.")
+        return 2
+
+    all_profiles = bp.load_profiles()
+    spec = args.profiles
+    if spec is None and args.profile is None:
+        # No flag given: ask how many profiles to run. Enter picks every
+        # numbered daily profile, so a new profile needs no code change.
+        if sys.stdin is not None and sys.stdin.isatty():
+            spec = ask_profile_spec(all_profiles)
+        if spec is None:
+            spec = str(daily_profile_count(all_profiles))
+            log(f"no console to ask; running {spec} profile(s).")
+    if spec is not None:
+        try:
+            chosen = choose_profiles(spec, all_profiles)
+        except ValueError as error:
+            log(str(error))
+            return 2
+        if not chosen:
+            log("no profiles selected.")
+            return 2
+        if len(chosen) > 1 and args.no_restart:
+            log("--no-restart only works with one profile; use --profile X or drop --no-restart.")
+            return 2
+    else:
+        profile = bp.resolve_profile(all_profiles, args.profile)
+        if profile is None:
+            log(f"No Brave profile matches {args.profile!r}.")
+            return 2
+        chosen = [profile]
+
+    total = len(chosen)
+
+    if args.stop_only:
+        stop_results: list[tuple[bp.Profile, bool]] = []
+        for position, profile in enumerate(chosen, 1):
+            begin_profile(profile, position, total)
+            stop_results.append((profile, stop_profile_codespaces(
+                args, profile, exe, debug=args.debug)))
+        LOG_PREFIX = ""
+        if total > 1:
+            log("summary:")
+            for profile, ok in stop_results:
+                log(f"  {profile.name!r:<16} [{'stopped' if ok else 'FAILED'}]")
+        return 0 if all(ok for _, ok in stop_results) else 1
+
+    loops = args.loops
+    if loops is None:
+        if sys.stdin is not None and sys.stdin.isatty():
+            print()
+            loops = ask_loop_count()
+        else:
+            loops = 1
+    if loops < 1:
+        log("--loops must be at least 1.")
+        return 2
+    if loops > 1:
+        log(f"running the whole pipeline {loops} times; "
+            f"random pause between passes: {loop_sleep_min:g}-{loop_sleep_max:g} min.")
+
+    results: list[tuple[bp.Profile, int]] = []
+    stop_failures = 0
+    for loop_index in range(1, loops + 1):
+        if loops > 1:
+            log(f"=== loop {loop_index}/{loops} ===")
+        entered: dict[str, float] = {}
+        failed_before_entry: list[bp.Profile] = []
+        loop_results: list[tuple[bp.Profile, int]] = []
+        for position, profile in enumerate(chosen, 1):
+            begin_profile(profile, position, total,
+                          loop_index if loops > 1 else None, loops)
+            code, entered_at = run_one_profile(args, profile, exe)
+
+            # A failed profile is retried before the summary says FAILED. Most
+            # failures are timing (a codespace that was still booting, a tab
+            # that closed while connecting), and a retry starts from a fresh
+            # page in the same profile.
+            attempt = 1
+            while code != 0 and attempt <= args.retries:
+                attempt += 1
+                log(f"profile {profile.name!r} failed; retry "
+                    f"{attempt - 1}/{args.retries} in {args.retry_delay:g}s ...")
+                time.sleep(args.retry_delay)
+                begin_profile(profile, position, total,
+                              loop_index if loops > 1 else None, loops)
+                retry_code, retry_entered = run_one_profile(args, profile, exe)
+                if entered_at is None and retry_entered is not None:
+                    entered_at = retry_entered
+                code = retry_code
+            if attempt > 1:
+                log(f"profile {profile.name!r}: {'ok' if code == 0 else 'still failing'} "
+                    f"after {attempt} attempts")
+
+            loop_results.append((profile, code))
+            results.append((profile, code))
+            if entered_at is not None:
+                entered[profile.directory] = entered_at
+                due = entered_at + args.stop_delay * 60.0
+                log(f"codespace timer: stop at {time.strftime('%H:%M', time.localtime(due))}"
+                    f" ({args.stop_delay:g} min from now)")
+            elif code != 0:
+                failed_before_entry.append(profile)
+
+        LOG_PREFIX = ""
+        if loops > 1:
+            log(f"loop {loop_index}/{loops} summary:")
+            for profile, code in loop_results:
+                log(f"  {profile.name!r:<16} [{'ok' if code == 0 else 'FAILED'}]")
+
+        # The last profile of this pass has finished its GitHub/docker/webtop
+        # work, so Brave is closed now and stays closed while the hour runs
+        # down. stop_profile_codespaces() starts it again for the stop round.
+        LOG_PREFIX = ""
+        finish_brave(args)
+
+        # Each pass ends with its own stop round, so every profile gets its
+        # full hour in this pass before the next pass enters the codespace
+        # again. Typing 2 at the loop question therefore means two separate
+        # one-hour sessions per profile, not one two-hour session.
+        if args.no_stop:
+            log("--no-stop: the codespaces are left running.")
+        elif entered or failed_before_entry:
+            # Each profile has its own one-hour deadline (the timer starts when
+            # its codespace was entered). They are handled in deadline order.
+            pending = [
+                (entered[profile.directory] + args.stop_delay * 60.0, profile)
+                for profile in chosen if profile.directory in entered
+            ]
+            if failed_before_entry:
+                # A profile that failed before its codespace could be opened
+                # may still have started one; stopping it with the rest keeps a
+                # half-started codespace from running the whole day.
+                log(f"failed profile(s) {', '.join(repr(p.name) for p in failed_before_entry)} "
+                    f"never entered a codespace; their codespaces are stopped too.")
+                pending += [(time.time(), profile) for profile in failed_before_entry]
+            pending.sort(key=lambda item: item[0])
+
+            if args.keep_brave:
+                log(f"keeping this window open to stop {len(pending)} codespace(s); "
+                    f"Ctrl+C to cancel.")
+            else:
+                log(f"Brave is closed; keeping the console open to stop "
+                    f"{len(pending)} codespace(s); Ctrl+C to cancel.")
+            for due, profile in pending:
+                LOG_PREFIX = f"[stop {profile.name!r}] "
+                if total > 1 or loops > 1:
+                    sub = "profile-" + re.sub(
+                        r"[^A-Za-z0-9._-]+", "-", profile.name).strip("-")
+                    SHOT_SUBDIR = f"loop-{loop_index}/{sub}" if loops > 1 else sub
+                else:
+                    SHOT_SUBDIR = None
+                sleep_until(due, f"stopping the codespace of profile {profile.name!r}")
+                if not stop_profile_codespaces(args, profile, exe, debug=args.debug):
+                    stop_failures += 1
+            LOG_PREFIX = ""
+            # Nothing needs the browser once the stop round is over.
+            finish_brave(args)
+        else:
+            log("no codespace was entered; nothing to stop.")
+
+        if loops > 1 and loop_index < loops:
+            LOG_PREFIX = ""
+            pause = random.uniform(loop_sleep_min * 60.0, loop_sleep_max * 60.0)
+            if pause > 0:
+                sleep_until(time.time() + pause, f"loop {loop_index + 1}/{loops}")
+            else:
+                log(f"starting loop {loop_index + 1}/{loops} ...")
+
+    LOG_PREFIX = ""
+    if total > 1 or loops > 1:
+        log("summary:")
+        for profile in chosen:
+            codes = [code for item, code in results if item is profile]
+            failed = sum(1 for code in codes if code != 0)
+            state = "ok" if failed == 0 else f"FAILED {failed}/{len(codes)}"
+            log(f"  {profile.name!r:<16} [{state}]")
+
+    ok = all(code == 0 for _, code in results) and stop_failures == 0
+    return 0 if ok else 1
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except KeyboardInterrupt:
+        print("\nInterrupted.")
+        sys.exit(130)

@@ -1,0 +1,7 @@
+# Runtime output: screenshots of each step and the mirrored run logs
+logs/
+shots/
+
+# Python
+__pycache__/
+*.py[cod]
