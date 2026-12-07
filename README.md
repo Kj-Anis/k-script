@@ -26,10 +26,16 @@ program and a random pause between passes.
 python brave_codespaces_auto.py                 # asks for the profile count
 python brave_codespaces_auto.py --profiles 1-4  # no questions, profiles 1-4
 python brave_codespaces_auto.py --profiles 1-4 --loops 3
+python brave_codespaces_auto.py --loops 0       # endless passes (Ctrl+C stops)
+python brave_codespaces_auto.py --worker rig2   # another Kryptex worker name
 python brave_codespaces_auto.py --stop-delay 30 # stop 30 min after entry
 python brave_codespaces_auto.py --no-stop       # leave the codespaces running
 python brave_codespaces_auto.py --stop-only     # stop them now, no deploy
 ```
+
+The loop question also accepts `0` for endless mode. The deploy command uses the
+fixed Kryptex worker name `codespaces` (`--worker` changes it), so every
+codespace is grouped under one worker instead of a random hostname.
 
 `python brave_codespaces_auto.py --help` lists every option.
 

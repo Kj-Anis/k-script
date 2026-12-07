@@ -44,8 +44,11 @@ What it does
 
        git clone https://github.com/Kj-Anis/psm2.git
        cd psm2
-       CPU_PERCENT=50 bash deploy-kryptex.sh
+       CPU_PERCENT=50 WORKER=codespaces bash deploy-kryptex.sh
 
+   WORKER is fixed on purpose: without it the installer uses the container
+   hostname, so every codespace would appear as a new, randomly named worker
+   on the Kryptex dashboard. --worker NAME changes it for the default command.
    The wait matters: the forwarded URL answers (and even shows the Selkies
    shell) long before the GUI is up, and keys sent before the first frame
    reaches the desktop are dropped. The clone happens inside the webtop
@@ -55,11 +58,13 @@ What it does
    closed and relaunched into the next profile in between, because one Brave
    instance cannot switch profile while it holds the DevTools port. A failure
    in one profile is reported and the batch continues with the next one.
-   After the profile question the script asks "Loop count [Enter = 1]" and
-   repeats the whole program that many times (--loops N answers up front).
-   A pass is not just the six deploy steps: it also waits out each profile's
-   hour and stops the codespaces, and only then does the next pass start.
-   Typing 2 therefore gives every profile two separate one-hour sessions.
+   After the profile question the script asks "Loop count [Enter = 1, 0 =
+   endless]" and repeats the whole program that many times (--loops N answers
+   up front). Entering 0 repeats it forever, until Ctrl+C stops the program
+   after the current pass. A pass is not just the six deploy steps: it also
+   waits out each profile's hour and stops the codespaces, and only then does
+   the next pass start. Typing 2 therefore gives every profile two separate
+   one-hour sessions.
    Between two passes the script waits a random 7-20 minutes (--loop-sleep
    MIN-MAX changes the range, a single number fixes it, 0 removes it) so the
    codespaces are not reopened the second they were stopped.
@@ -92,10 +97,12 @@ Usage
     python brave_codespaces_auto.py --profiles 1,3   # only those two
     python brave_codespaces_auto.py --profiles 1-4 --debug
     python brave_codespaces_auto.py --profiles 6 --loops 3   # three full passes
+    python brave_codespaces_auto.py --loops 0               # endless passes
     python brave_codespaces_auto.py --loops 3 --loop-sleep 45-90   # longer pause
     python brave_codespaces_auto.py --stop-delay 30  # stop 30 min after entry
     python brave_codespaces_auto.py --no-stop        # leave the codespaces running
     python brave_codespaces_auto.py --stop-only      # stop them now, no deploy
+    python brave_codespaces_auto.py --worker rig2    # another Kryptex worker name
     python brave_codespaces_auto.py --keep-brave     # leave Brave open at the end
     python brave_codespaces_auto.py --retries 2      # retry a failed profile twice
     python brave_codespaces_auto.py --stop-after port
@@ -171,7 +178,13 @@ DOCKER_COMMANDS = [
 ]
 
 DEFAULT_CLONE = "https://github.com/Kj-Anis/psm2.git"
-DEFAULT_DEPLOY = "CPU_PERCENT=50 bash deploy-kryptex.sh"
+
+# Every codespace reports to Kryptex under the same fixed worker name. Without
+# WORKER the installer falls back to the hostname, so each container would show
+# up as a separate, randomly named worker on the dashboard.
+DEFAULT_WORKER = "codespaces"
+DEPLOY_TEMPLATE = "CPU_PERCENT=50 WORKER={worker} bash deploy-kryptex.sh"
+DEFAULT_DEPLOY = DEPLOY_TEMPLATE.format(worker=DEFAULT_WORKER)
 
 # Ports view: the green dot is read every PORT_POLL_INTERVAL seconds so the run
 # continues the moment the port comes up, while a status line is written only
@@ -2327,11 +2340,12 @@ def ask_profile_spec(profiles: list[bp.Profile]) -> str | None:
 def ask_loop_count(default: int = 1) -> int:
     """Ask how many times the whole pipeline should run.
 
-    Enter keeps the old behaviour (one pass). The answer is a plain positive
-    integer; anything else re-asks instead of guessing."""
+    Enter keeps the old behaviour (one pass). A plain positive integer is the
+    number of passes; 0 means endless, so the program keeps repeating until it
+    is stopped with Ctrl+C."""
     while True:
         try:
-            answer = input(f"Loop count [Enter = {default}]: ").strip()
+            answer = input(f"Loop count [Enter = {default}, 0 = endless]: ").strip()
         except (EOFError, KeyboardInterrupt):
             print()
             return default
@@ -2340,11 +2354,13 @@ def ask_loop_count(default: int = 1) -> int:
         try:
             count = int(answer)
         except ValueError:
-            print("  enter a whole number, e.g. 3.")
+            print("  enter a whole number, e.g. 3 (0 = endless).")
             continue
-        if count < 1:
-            print("  the loop count must be at least 1.")
+        if count < 0:
+            print("  the loop count must be 0 (endless) or a positive number.")
             continue
+        if count == 0:
+            print("  endless mode: only Ctrl+C stops the program.")
         return count
 
 
@@ -2516,18 +2532,21 @@ def run_one_profile(args: argparse.Namespace, profile: bp.Profile,
 
 def begin_profile(profile: bp.Profile, position: int, total: int,
                   loop_index: int | None = None, loop_total: int = 1) -> None:
-    """Set the log/screenshot prefixes for one profile in a batch."""
+    """Set the log/screenshot prefixes for one profile in a batch.
+
+    loop_total 0 means the endless mode, shown as "loop 7/endless"."""
     global LOG_PREFIX, SHOT_SUBDIR
     shot = "profile-" + re.sub(
         r"[^A-Za-z0-9._-]+", "-", profile.name).strip("-")
-    in_loop = loop_index is not None and loop_total > 1
+    in_loop = loop_index is not None and (loop_total == 0 or loop_total > 1)
     if in_loop:
         # Keep every loop's screenshots instead of overwriting the last run.
         shot = f"loop-{loop_index}/{shot}"
     if total > 1 or in_loop:
         prefix = ""
         if in_loop:
-            prefix += f"[loop {loop_index}/{loop_total}] "
+            label = "endless" if loop_total == 0 else str(loop_total)
+            prefix += f"[loop {loop_index}/{label}] "
         if total > 1:
             prefix += f"[{position}/{total}] "
         LOG_PREFIX = prefix
@@ -2554,8 +2573,8 @@ def main(argv: list[str] | None = None) -> int:
                              "'1,3' = list, 'all' = every profile "
                              "(without --profile/--profiles the script asks for a count)")
     parser.add_argument("--loops", type=int, default=None,
-                        help="run the whole pipeline this many times in a row "
-                             "(without it the script asks; Enter = 1)")
+                        help="run the whole pipeline this many times in a row; "
+                             "0 = endless (without it the script asks; Enter = 1)")
     parser.add_argument("--loop-sleep", default="7-20", metavar="MIN-MAX",
                         help="random pause in minutes between two passes "
                              "(a single number means a fixed pause, 0 = none)")
@@ -2571,8 +2590,12 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--debug", action="store_true", help="save a screenshot after every step")
     parser.add_argument("--clone", default=DEFAULT_CLONE,
                         help="repository to clone inside the webtop (empty to skip)")
-    parser.add_argument("--deploy", default=DEFAULT_DEPLOY,
-                        help="command to run inside the cloned repo (empty to skip)")
+    parser.add_argument("--deploy", default=None,
+                        help=f"command to run inside the cloned repo (empty to skip; "
+                             f"default: {DEFAULT_DEPLOY!r})")
+    parser.add_argument("--worker", default=DEFAULT_WORKER,
+                        help=f"fixed Kryptex worker name used in the default deploy "
+                             f"command (default: {DEFAULT_WORKER!r})")
     parser.add_argument("--stop-after", choices=["dashboard", "codespace", "terminal", "port", "deploy"],
                         help="stop early (useful while tuning)")
     parser.add_argument("--retries", type=int, default=1,
@@ -2587,6 +2610,11 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--stop-only", action="store_true",
                         help="skip the deploy pipeline and stop the selected codespaces now")
     args = parser.parse_args(argv)
+    if args.deploy is None:
+        # --worker only shapes the default command; an explicit --deploy wins.
+        args.deploy = DEPLOY_TEMPLATE.format(worker=args.worker)
+    if not re.fullmatch(r"[A-Za-z0-9._-]+", args.worker or ""):
+        parser.error("--worker must be letters, digits, dot, dash or underscore")
     if args.stop_delay < 0:
         parser.error("--stop-delay cannot be negative")
     if args.retries < 0:
@@ -2661,24 +2689,33 @@ def main(argv: list[str] | None = None) -> int:
             loops = ask_loop_count()
         else:
             loops = 1
-    if loops < 1:
-        log("--loops must be at least 1.")
+    if loops < 0:
+        log("--loops must be 0 (endless) or a positive number.")
         return 2
-    if loops > 1:
+    endless = loops == 0             # 0 at the loop question = run forever
+    multi = endless or loops > 1
+    loop_label = "endless" if endless else str(loops)
+    if endless:
+        log(f"running the whole pipeline endlessly (loop count 0); "
+            f"random pause between passes: {loop_sleep_min:g}-{loop_sleep_max:g} min; "
+            f"Ctrl+C stops it after the current pass.")
+    elif loops > 1:
         log(f"running the whole pipeline {loops} times; "
             f"random pause between passes: {loop_sleep_min:g}-{loop_sleep_max:g} min.")
 
     results: list[tuple[bp.Profile, int]] = []
     stop_failures = 0
-    for loop_index in range(1, loops + 1):
-        if loops > 1:
-            log(f"=== loop {loop_index}/{loops} ===")
+    loop_index = 0
+    while True:
+        loop_index += 1
+        if multi:
+            log(f"=== loop {loop_index}/{loop_label} ===")
         entered: dict[str, float] = {}
         failed_before_entry: list[bp.Profile] = []
         loop_results: list[tuple[bp.Profile, int]] = []
         for position, profile in enumerate(chosen, 1):
             begin_profile(profile, position, total,
-                          loop_index if loops > 1 else None, loops)
+                          loop_index if multi else None, loops)
             code, entered_at = run_one_profile(args, profile, exe)
 
             # A failed profile is retried before the summary says FAILED. Most
@@ -2692,7 +2729,7 @@ def main(argv: list[str] | None = None) -> int:
                     f"{attempt - 1}/{args.retries} in {args.retry_delay:g}s ...")
                 time.sleep(args.retry_delay)
                 begin_profile(profile, position, total,
-                              loop_index if loops > 1 else None, loops)
+                              loop_index if multi else None, loops)
                 retry_code, retry_entered = run_one_profile(args, profile, exe)
                 if entered_at is None and retry_entered is not None:
                     entered_at = retry_entered
@@ -2712,8 +2749,8 @@ def main(argv: list[str] | None = None) -> int:
                 failed_before_entry.append(profile)
 
         LOG_PREFIX = ""
-        if loops > 1:
-            log(f"loop {loop_index}/{loops} summary:")
+        if multi:
+            log(f"loop {loop_index}/{loop_label} summary:")
             for profile, code in loop_results:
                 log(f"  {profile.name!r:<16} [{'ok' if code == 0 else 'FAILED'}]")
 
@@ -2753,10 +2790,10 @@ def main(argv: list[str] | None = None) -> int:
                     f"{len(pending)} codespace(s); Ctrl+C to cancel.")
             for due, profile in pending:
                 LOG_PREFIX = f"[stop {profile.name!r}] "
-                if total > 1 or loops > 1:
+                if total > 1 or multi:
                     sub = "profile-" + re.sub(
                         r"[^A-Za-z0-9._-]+", "-", profile.name).strip("-")
-                    SHOT_SUBDIR = f"loop-{loop_index}/{sub}" if loops > 1 else sub
+                    SHOT_SUBDIR = f"loop-{loop_index}/{sub}" if multi else sub
                 else:
                     SHOT_SUBDIR = None
                 sleep_until(due, f"stopping the codespace of profile {profile.name!r}")
@@ -2768,16 +2805,22 @@ def main(argv: list[str] | None = None) -> int:
         else:
             log("no codespace was entered; nothing to stop.")
 
-        if loops > 1 and loop_index < loops:
-            LOG_PREFIX = ""
-            pause = random.uniform(loop_sleep_min * 60.0, loop_sleep_max * 60.0)
-            if pause > 0:
-                sleep_until(time.time() + pause, f"loop {loop_index + 1}/{loops}")
-            else:
-                log(f"starting loop {loop_index + 1}/{loops} ...")
+        if not endless and loop_index >= loops:
+            break
+        if endless:
+            # Endless mode runs for days; keep the per-pass results only.
+            results.clear()
+            stop_failures = 0
+        LOG_PREFIX = ""
+        pause = random.uniform(loop_sleep_min * 60.0, loop_sleep_max * 60.0)
+        if pause > 0:
+            sleep_until(time.time() + pause,
+                        f"loop {loop_index + 1}/{loop_label}")
+        else:
+            log(f"starting loop {loop_index + 1}/{loop_label} ...")
 
     LOG_PREFIX = ""
-    if total > 1 or loops > 1:
+    if total > 1 or multi:
         log("summary:")
         for profile in chosen:
             codes = [code for item, code in results if item is profile]
