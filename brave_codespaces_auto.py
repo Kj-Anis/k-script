@@ -195,6 +195,15 @@ PORT_POLL_INTERVAL = 2.0
 PORT_STATUS_INTERVAL = 30.0
 PORT_PROBE_INTERVAL = 10.0
 
+# A forwarded tab sometimes never paints: GitHub routes the URL and the proxy
+# answers, but the tab stays blank (readyState "complete", empty body) until it
+# is requested again - a manual refresh loads the app immediately.
+# wait_for_app() does that refresh itself, with a growing delay so a slow
+# handshake is not restarted over and over: three reloads (12s, 20s, 30s of
+# blankness) and then the old patient 60s navigate.
+APP_BLANK_RELOAD_WAITS = (12.0, 20.0, 30.0)
+APP_BLANK_NAVIGATE_AFTER = 45.0     # a page that is still loading gets longer
+
 SHOTS_DIR = Path.cwd() / "shots"
 SHOT_SUBDIR: str | None = None     # per-profile folder, set by main()
 
@@ -1902,7 +1911,13 @@ def wait_for_app(url: str, port: int, timeout: float = 600.0) -> bool:
     GitHub's proxy also answers an empty 404 for a while after a codespace is
     resumed; Brave shows that as "HTTP ERROR 404" on a chrome-error page. Such
     a page is navigated again rather than reloaded, and the wait is long
-    enough for the proxy to catch up."""
+    enough for the proxy to catch up.
+
+    A tab that stays blank is refreshed the way a manual refresh would be:
+    the proxy sometimes hands out a page that never paints until it is asked
+    again. The reload is deliberately limited to a blank body, because
+    navigating during the "Connecting to the forwarded port..." handshake
+    restarts it; that page has text, so it is left alone."""
     log("waiting for the forwarded app to come up ...")
     host = urlparse(url).hostname or ""
     marker = host.split(".")[0]  # e.g. "name-6080"
@@ -1926,12 +1941,16 @@ def wait_for_app(url: str, port: int, timeout: float = 600.0) -> bool:
     page.call("Page.enable")
     last = ""
     attempt = 0
+    reloads = 0
+    blank_since = 0.0
     last_navigate = time.time()
     while time.time() < deadline:
         attempt += 1
         try:
             state = page.eval(
                 "({host: location.host, "
+                " title: document.title || '', "
+                " ready: document.readyState || '', "
                 " text: (document.body ? document.body.innerText.slice(0, 400) : '')})"
             ) or {}
         except CdpError:
@@ -1945,18 +1964,86 @@ def wait_for_app(url: str, port: int, timeout: float = 600.0) -> bool:
         if same_host and text and not broken:
             log("the forwarded app is up.")
             return True
-        # Navigate again only for a real error page, or when the tab has shown
-        # nothing for a long time. The port handshake starts with an empty
-        # "Connecting to the forwarded port..." page; navigating during it
-        # restarts the handshake, so the app would never finish loading.
-        if broken or time.time() - last_navigate > 60:
+
+        now = time.time()
+        ready = state.get("ready") or ""
+        if broken:
+            # Error page: a real navigation is needed, a reload keeps the error.
+            blank_since = 0.0
             try:
                 page.call("Page.navigate", url=url)
             except CdpError:
                 pass
-            last_navigate = time.time()
+            last_navigate = now
+        elif not text:
+            # Nothing painted. A page that says it finished loading but has an
+            # empty body is the stuck case a manual refresh fixes, so reload it
+            # instead of waiting for the 60s navigate timer. Each reload gets a
+            # longer grace period, so a slow port handshake is not restarted
+            # endlessly; after three attempts the old 60s navigate takes over.
+            if not blank_since:
+                blank_since = now
+            blank_for = now - blank_since
+            if not same_host:
+                # The tab is not even on the forwarded host (about:blank, a
+                # crash, or an eval that keeps failing). Reloading it would
+                # reload the wrong page, so point it at the URL again.
+                if blank_for >= APP_BLANK_RELOAD_WAITS[0]:
+                    try:
+                        page.call("Page.navigate", url=url)
+                        log(f"the forwarded tab is blank on the wrong page; "
+                            f"navigated to it again")
+                    except CdpError as error:
+                        log(f"could not navigate the blank tab: {error}")
+                    blank_since = now
+                    last_navigate = now
+            elif ready == "complete":
+                if reloads < len(APP_BLANK_RELOAD_WAITS):
+                    if blank_for >= APP_BLANK_RELOAD_WAITS[reloads]:
+                        try:
+                            page.call("Page.reload", ignoreCache=True)
+                            log(f"the forwarded tab was blank for {blank_for:.0f}s; "
+                                f"reloaded it (like a manual refresh)")
+                        except CdpError as error:
+                            log(f"could not reload the blank tab: {error}")
+                        reloads += 1
+                        blank_since = now
+                        last_navigate = now
+                elif blank_for >= 60:
+                    try:
+                        page.call("Page.navigate", url=url)
+                        log(f"the forwarded tab was still blank after "
+                            f"{reloads} reloads; navigated to it again")
+                    except CdpError as error:
+                        log(f"could not navigate the blank tab: {error}")
+                    blank_since = now
+                    last_navigate = now
+            elif blank_for >= APP_BLANK_NAVIGATE_AFTER and now - last_navigate > 60:
+                # Still loading: reloading would interrupt it, so only a fresh
+                # navigation is used, and rarely.
+                try:
+                    page.call("Page.navigate", url=url)
+                except CdpError:
+                    pass
+                blank_since = now
+                last_navigate = now
+        else:
+            # Real content on the wrong host (interstitial) or a slow host swap:
+            # keep the old 60s navigate as a last resort.
+            blank_since = 0.0
+            if now - last_navigate > 60:
+                try:
+                    page.call("Page.navigate", url=url)
+                except CdpError:
+                    pass
+                last_navigate = now
         if attempt == 1 or attempt % 10 == 0:
-            first = text.splitlines()[0][:70] if text else "no content yet"
+            if text:
+                first = text.splitlines()[0][:70]
+            else:
+                title = (state.get("title") or "").strip()[:30]
+                first = f"no content yet ({ready or 'loading'}" + (
+                    f", title {title!r})" if title else ")")
             log(f"not up yet: {first!r}")
         time.sleep(3.0)
     log(f"the forwarded app did not come up in time (last: {last[:80]!r}).")
