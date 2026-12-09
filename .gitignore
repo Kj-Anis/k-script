@@ -2,6 +2,11 @@
 logs/
 shots/
 
+# Per-profile GitHub Codespaces quota snapshot (contains account names)
+codespaces-quota.csv
+codespaces-quota.json
+codespaces-quota.*.tmp
+
 # Python
 __pycache__/
 *.py[cod]

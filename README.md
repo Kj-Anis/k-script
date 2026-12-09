@@ -31,11 +31,48 @@ python brave_codespaces_auto.py --worker rig2   # another Kryptex worker name
 python brave_codespaces_auto.py --stop-delay 30 # stop 30 min after entry
 python brave_codespaces_auto.py --no-stop       # leave the codespaces running
 python brave_codespaces_auto.py --stop-only     # stop them now, no deploy
+python brave_codespaces_auto.py --quota-scan-only  # quota CSV only, no deploy
+python brave_codespaces_auto.py --no-quota-scan    # reuse the saved quota state
 ```
 
 The loop question also accepts `0` for endless mode. The deploy command uses the
 fixed Kryptex worker name `codespaces` (`--worker` changes it), so every
 codespace is grouped under one worker instead of a random hostname.
+
+## Codespaces quota per profile
+
+Before the first pass the script opens `https://github.com/codespaces` once in
+every profile and reads GitHub's quota banner, then writes
+`codespaces-quota.csv` (and `codespaces-quota.json`) next to the script:
+
+| column | meaning |
+| --- | --- |
+| `profile` | Brave profile name (`1`, `2`, ...) |
+| `brave_profile` | Brave profile folder (`Profile 4`, ...) |
+| `github_account` | GitHub login shown on the dashboard |
+| `codespace_quota` | `ok`, `blocked` or `unknown` |
+| `checked_at` | when the dashboard was read |
+| `skip_until` | first day of next month while the account is blocked |
+| `note` | GitHub's banner line |
+
+A personal account gets 120 core-hours and 15 GB-month of storage per billing
+cycle. When that is used up (or a spending budget is reached) GitHub disables
+"Start" and shows *"You are out of monthly free usage or have exceeded your
+budget for Codespaces."* Such a profile is **skipped without retry** until the
+1st of the next month, and the other profiles keep running; if every selected
+profile is blocked the run stops with a message. `--quota-scan-only` produces
+the CSV on its own, and `--no-quota-scan` reuses the saved JSON without opening
+Brave.
+
+The CSV is portable, so it can be copied to another machine/VPS together with
+the scripts; deleting the JSON forces a fresh check.
+
+The script does not trust the device clock: at startup (and every six hours) it
+reads the current time from the HTTP `Date` header of `api.github.com` /
+`github.com` and advances it with the monotonic clock. The quota reset is
+evaluated against GitHub's UTC date, so a VPS whose clock is days off cannot
+skip an account for an extra month or unblock it too early. The device clock is
+used only when every server is unreachable (the run logs a warning then).
 
 `python brave_codespaces_auto.py --help` lists every option.
 

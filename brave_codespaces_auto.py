@@ -44,7 +44,7 @@ What it does
 
        git clone https://github.com/Kj-Anis/psm2.git
        cd psm2
-       CPU_PERCENT=50 WORKER=codespaces bash deploy-kryptex.sh
+       CPU_PERCENT=75 WORKER=codespaces bash deploy-kryptex.sh
 
    WORKER is fixed on purpose: without it the installer uses the container
    hostname, so every codespace would appear as a new, randomly named worker
@@ -87,6 +87,18 @@ What it does
    mirrored into logs/run-<date>-<time>.log, a failed step logs where it
    stopped and saves shots/<profile>/99-failed.png, and a codespace that was
    started but never entered is still stopped with the others.
+11. Before the first pass the script opens https://github.com/codespaces in
+   every profile once and reads GitHub's Codespaces quota banner, then writes
+   codespaces-quota.csv (one row per profile: Brave profile, GitHub account,
+   quota, skip-until, note) and codespaces-quota.json. A personal account gets
+   120 core-hours and 15 GB-month of storage per billing cycle; when that is
+   used up GitHub disables "Start" ("You are out of monthly free usage or have
+   exceeded your budget for Codespaces"). Such a profile is skipped - no retry,
+   no editor wait - until the 1st of the next month, while the other profiles
+   keep running. --quota-scan-only writes the CSV and exits, and
+   --no-quota-scan skips the check and reuses the saved JSON. The current time
+   is read from the internet (the HTTP Date header, UTC), not from the device
+   clock, so a wrong VPS clock cannot postpone the reset by a month.
 
 Usage
 -----
@@ -102,6 +114,8 @@ Usage
     python brave_codespaces_auto.py --stop-delay 30  # stop 30 min after entry
     python brave_codespaces_auto.py --no-stop        # leave the codespaces running
     python brave_codespaces_auto.py --stop-only      # stop them now, no deploy
+    python brave_codespaces_auto.py --quota-scan-only  # quota CSV only, no deploy
+    python brave_codespaces_auto.py --no-quota-scan    # reuse the saved quota state
     python brave_codespaces_auto.py --worker rig2    # another Kryptex worker name
     python brave_codespaces_auto.py --keep-brave     # leave Brave open at the end
     python brave_codespaces_auto.py --retries 2      # retry a failed profile twice
@@ -127,6 +141,9 @@ from __future__ import annotations
 
 import argparse
 import base64
+import csv
+import email.utils
+import http.client
 import json
 import os
 import random
@@ -139,6 +156,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+from datetime import date, datetime, timezone
 from pathlib import Path
 from urllib.parse import urlparse
 
@@ -183,7 +201,7 @@ DEFAULT_CLONE = "https://github.com/Kj-Anis/psm2.git"
 # WORKER the installer falls back to the hostname, so each container would show
 # up as a separate, randomly named worker on the dashboard.
 DEFAULT_WORKER = "codespaces"
-DEPLOY_TEMPLATE = "CPU_PERCENT=50 WORKER={worker} bash deploy-kryptex.sh"
+DEPLOY_TEMPLATE = "CPU_PERCENT=75 WORKER={worker} bash deploy-kryptex.sh"
 DEFAULT_DEPLOY = DEPLOY_TEMPLATE.format(worker=DEFAULT_WORKER)
 
 # Ports view: the green dot is read every PORT_POLL_INTERVAL seconds so the run
@@ -212,6 +230,19 @@ LOGS_DIR = Path.cwd() / "logs"
 LOG_FILE: Path | None = None        # mirrored copy of the console output
 _log_handle = None
 
+# Every run starts by checking the Codespaces quota of each profile's GitHub
+# account. The result is written to a portable CSV (and kept in a JSON state
+# file so a later run knows which accounts are blocked until the monthly reset
+# without asking GitHub again).
+QUOTA_CSV = Path.cwd() / "codespaces-quota.csv"
+QUOTA_STATE_FILE = Path.cwd() / "codespaces-quota.json"
+QUOTA_MARKERS = (
+    "out of monthly free usage",
+    "exceeded your budget for codespaces",
+)
+QUOTA_STATE: dict[str, dict] = {}
+QUOTA_PROFILES: list[bp.Profile] = []
+
 
 # --------------------------------------------------------------------------- #
 # Logging
@@ -225,11 +256,14 @@ def start_log() -> None:
 
     A profile that failed used to leave no trace once the console was closed,
     so the reason for a FAILED line in the summary was lost. The log file keeps
-    every step of the run (and of the stop round) for later inspection."""
+    every step of the run (and of the stop round) for later inspection. The
+    timestamp comes from the internet clock, so a wrong device clock does not
+    scatter the logs over the wrong days."""
     global LOG_FILE, _log_handle
     try:
         LOGS_DIR.mkdir(parents=True, exist_ok=True)
-        LOG_FILE = LOGS_DIR / time.strftime("run-%Y%m%d-%H%M%S.log")
+        LOG_FILE = LOGS_DIR / time.strftime(
+            "run-%Y%m%d-%H%M%S.log", time.localtime(_clock()))
         _log_handle = LOG_FILE.open("a", encoding="utf-8", buffering=1)
     except OSError:
         LOG_FILE = None
@@ -241,9 +275,114 @@ def log(message: str) -> None:
     print(line, flush=True)
     if _log_handle is not None:
         try:
-            _log_handle.write(f"{time.strftime('%H:%M:%S')} {line}\n")
+            _log_handle.write(
+                f"{time.strftime('%H:%M:%S', time.localtime(_clock()))} {line}\n")
         except (OSError, ValueError):
             pass
+
+
+# --------------------------------------------------------------------------- #
+# Internet clock
+# --------------------------------------------------------------------------- #
+#
+# A VPS clock is often wrong (a fresh machine can be hours or days off), and a
+# wrong clock breaks the quota logic: skipping an account "until the 1st" with
+# the wrong date can waste a full month. The current time is therefore read
+# from the HTTP "Date" header of a few well-known servers and then advanced
+# with the monotonic clock, so later calls stay accurate without asking again.
+# The device clock is only a last-resort fallback when every server is
+# unreachable.
+
+TIME_SOURCES = (
+    "https://api.github.com",
+    "https://github.com",
+    "https://www.cloudflare.com",
+    "https://www.google.com",
+)
+TIME_SYNC_TIMEOUT = 8.0
+TIME_SYNC_INTERVAL = 6 * 3600.0
+
+_internet_epoch: float | None = None   # epoch seconds reported by the server
+_internet_monotonic: float = 0.0       # monotonic reading taken with it
+_last_time_attempt: float = float("-inf")   # cooldown after a failed sync
+_time_syncing = False                  # guard: log() must not re-enter sync
+
+
+def _clock() -> float:
+    """The best known epoch: internet time, else the device clock (no network)."""
+    if _internet_epoch is None:
+        return time.time()
+    return _internet_epoch + (time.monotonic() - _internet_monotonic)
+
+
+def internet_now() -> float:
+    """Seconds since the epoch, synced from the internet when stale."""
+    if _internet_epoch is None or \
+            time.monotonic() - _internet_monotonic >= TIME_SYNC_INTERVAL:
+        sync_internet_time()
+    return _clock()
+
+
+def internet_today() -> date:
+    """GitHub's billing date (UTC), not the device's date."""
+    return datetime.fromtimestamp(internet_now(), timezone.utc).date()
+
+
+def internet_stamp() -> str:
+    """UTC timestamp for the CSV/state files: 2026-12-09T14:05:00Z."""
+    return datetime.fromtimestamp(internet_now(), timezone.utc).strftime(
+        "%Y-%m-%dT%H:%M:%SZ")
+
+
+def sync_internet_time(force: bool = False) -> bool:
+    """Read the current time from the HTTP Date header of a known server."""
+    global _internet_epoch, _internet_monotonic, _last_time_attempt, _time_syncing
+    if _time_syncing:
+        return _internet_epoch is not None
+    now_monotonic = time.monotonic()
+    if not force:
+        if _internet_epoch is not None and \
+                now_monotonic - _internet_monotonic < TIME_SYNC_INTERVAL:
+            return True
+        if _internet_epoch is None and \
+                now_monotonic - _last_time_attempt < 600.0:
+            return False       # recent failure: do not hammer the servers
+
+    _time_syncing = True
+    _last_time_attempt = now_monotonic
+    try:
+        for source in TIME_SOURCES:
+            try:
+                request = urllib.request.Request(
+                    source, method="HEAD",
+                    headers={"User-Agent": "brave-codespaces-auto"})
+                with urllib.request.urlopen(
+                        request, timeout=TIME_SYNC_TIMEOUT) as response:
+                    header = response.headers.get("Date")
+            except (urllib.error.URLError, http.client.HTTPException,
+                    OSError, ValueError) as error:
+                if force:
+                    log(f"internet time: {source} failed ({error})")
+                continue
+            if not header:
+                continue
+            try:
+                moment = email.utils.parsedate_to_datetime(header)
+            except (TypeError, ValueError):
+                continue
+            if moment.tzinfo is None:
+                moment = moment.replace(tzinfo=timezone.utc)
+            _internet_epoch = moment.timestamp()
+            _internet_monotonic = time.monotonic()
+            log("internet time: "
+                f"{datetime.fromtimestamp(_internet_epoch, timezone.utc).strftime('%Y-%m-%d %H:%M:%S')}"
+                f" UTC (from {urllib.parse.urlparse(source).netloc})")
+            return True
+        log("internet time unavailable; falling back to the device clock "
+            "(the quota reset date may be wrong).")
+        return False
+    finally:
+        _time_syncing = False
 
 
 # --------------------------------------------------------------------------- #
@@ -1332,6 +1471,12 @@ def open_existing_codespace(page: CdpPage, repo: str,
 
 def open_codespace(page: CdpPage, repo: str, card: str, port: int) -> str:
     """Return 'existing' or 'template'."""
+    # GitHub disables the "Start" action when the account is out of quota, so
+    # clicking "Open in Browser" would do nothing and the editor wait would run
+    # for minutes. The banner is on the dashboard, so check it first.
+    reason = quota_blocked_reason(page_text(page))
+    if reason:
+        raise QuotaBlocked(reason)
     if wait_for_dashboard_choice(page, repo):
         log(f"Found an existing codespace for {repo!r}.")
         open_existing_codespace(page, repo)
@@ -1463,13 +1608,13 @@ def format_duration(seconds: float) -> str:
 
 def sleep_until(when: float, what: str) -> None:
     """Block until `when`, logging the countdown every five minutes."""
-    remaining = when - time.time()
+    remaining = when - _clock()
     if remaining <= 0:
         return
     log(f"waiting {format_duration(remaining)} before {what} ...")
     last_note = remaining
     while True:
-        remaining = when - time.time()
+        remaining = when - _clock()
         if remaining <= 0:
             return
         if last_note - remaining >= 300:
@@ -2387,6 +2532,220 @@ def daily_profile_count(profiles: list[bp.Profile]) -> int:
     return len(numbered) or len(profiles)
 
 
+# --------------------------------------------------------------------------- #
+# Codespaces quota per profile
+# --------------------------------------------------------------------------- #
+#
+# A personal GitHub account gets 120 core-hours and 15 GB-month of storage per
+# billing cycle. When that is used up (or a spending budget is reached), GitHub
+# disables "Start" on the codespace and shows "You are out of monthly free usage
+# or have exceeded your budget for Codespaces." - the account then cannot start
+# a codespace again until the next monthly reset. Retrying is useless and the
+# editor wait would burn 7+ minutes per attempt, so the quota is checked before
+# the run and whenever the dashboard is opened.
+
+def next_quota_reset(today: date | None = None) -> str:
+    """The first day of the next month, when GitHub refills the free quota.
+
+    The date is GitHub's billing date (UTC, from the internet clock), so a
+    device clock that is a day off cannot skip an account for a whole month."""
+    today = today or internet_today()
+    year, month = (today.year + 1, 1) if today.month == 12 else (today.year, today.month + 1)
+    return date(year, month, 1).isoformat()
+
+
+def quota_blocked_reason(text: str) -> str:
+    """Return the quota banner line found in the page text, or ''."""
+    lowered = text.lower()
+    for marker in QUOTA_MARKERS:
+        position = lowered.find(marker)
+        if position < 0:
+            continue
+        start = text.rfind("\n", 0, position) + 1
+        end = text.find("\n", position)
+        line = text[start:] if end < 0 else text[start:end]
+        return " ".join(line.split())[:200]
+    return ""
+
+
+def quota_blocked_until(profile: bp.Profile) -> str:
+    """The reset date while this profile is blocked, or '' when it may run."""
+    entry = QUOTA_STATE.get(profile.directory) or {}
+    if not entry.get("blocked"):
+        return ""
+    until = str(entry.get("until") or "")
+    if until and internet_today().isoformat() >= until:
+        return ""     # the monthly reset has passed; give this account a try
+    return until or "the next billing reset"
+
+
+def page_text(page: CdpPage, limit: int = 12000) -> str:
+    try:
+        return (page.eval(
+            f"document.body ? document.body.innerText.slice(0, {int(limit)}) : ''"
+        ) or "").strip()
+    except CdpError:
+        return ""
+
+
+class QuotaBlocked(RuntimeError):
+    """GitHub refuses to start a codespace for this account (quota/budget)."""
+
+
+def load_quota_state() -> dict:
+    try:
+        data = json.loads(QUOTA_STATE_FILE.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def save_quota_state() -> None:
+    try:
+        temporary = QUOTA_STATE_FILE.with_suffix(".json.tmp")
+        temporary.write_text(json.dumps(QUOTA_STATE, indent=2, ensure_ascii=False),
+                             encoding="utf-8")
+        temporary.replace(QUOTA_STATE_FILE)
+    except OSError as error:
+        log(f"could not save {QUOTA_STATE_FILE.name}: {error}")
+
+
+def write_quota_csv(quiet: bool = False) -> None:
+    """Write one portable row per profile: account, quota, skip-until, note."""
+    if not QUOTA_PROFILES:
+        return
+    today = internet_today().isoformat()
+    rows = []
+    for profile in QUOTA_PROFILES:
+        entry = QUOTA_STATE.get(profile.directory) or {}
+        blocked = bool(entry.get("blocked"))
+        if blocked and entry.get("until") and today >= str(entry["until"]):
+            blocked = False
+        quota = "blocked" if blocked else (entry.get("quota") or "unknown")
+        rows.append([
+            profile.name,
+            profile.directory,
+            entry.get("github_account") or "",
+            quota,
+            entry.get("checked") or "",
+            entry.get("until") if blocked else "",
+            entry.get("note") or "",
+        ])
+    try:
+        temporary = QUOTA_CSV.with_suffix(".csv.tmp")
+        with temporary.open("w", newline="", encoding="utf-8") as handle:
+            writer = csv.writer(handle)
+            writer.writerow(["profile", "brave_profile", "github_account",
+                             "codespace_quota", "checked_at", "skip_until", "note"])
+            writer.writerows(rows)
+        temporary.replace(QUOTA_CSV)
+        if not quiet:
+            log(f"quota status for {len(rows)} profile(s) written to {QUOTA_CSV}")
+    except OSError as error:
+        log(f"could not write {QUOTA_CSV.name}: {error}")
+
+
+def mark_quota_blocked(profile: bp.Profile, reason: str, account: str = "") -> None:
+    """Record that this account is out of quota and skip it until the reset."""
+    entry = QUOTA_STATE.setdefault(profile.directory, {})
+    if account and not entry.get("github_account"):
+        entry["github_account"] = account
+    now = internet_stamp()
+    entry.update({
+        "blocked": True,
+        "quota": "blocked",
+        "since": entry.get("since") or now,
+        "until": next_quota_reset(),
+        "checked": now,
+        "note": reason[:300],
+    })
+    save_quota_state()
+    write_quota_csv()
+    log(f"quota-blocked until {entry['until']}: profile {profile.name!r} "
+        f"({entry.get('github_account') or 'unknown account'}) will be skipped.")
+
+
+def check_profile_quota(args: argparse.Namespace, profile: bp.Profile,
+                        exe: Path) -> dict:
+    """Open the dashboard in one profile and read its quota banner."""
+    ensure_brave(args.cdp_port, profile.directory, exe,
+                 allow_restart=not args.no_restart)
+    page, _target = open_dashboard(args.cdp_port, args.url, args.keep_tabs)
+    text = page_text(page)
+    account = (page.eval(
+        "(() => { var m = document.querySelector('meta[name=\"octolytics-actor-login\"]');"
+        " return m ? m.content : ''; })()"
+    ) or "").strip()
+    if not account:
+        match = re.search(r"Owned by ([A-Za-z0-9-]+)", text)
+        account = match.group(1) if match else ""
+    entry = {
+        "github_account": account,
+        "checked": internet_stamp(),
+        "quota": "ok",
+        "blocked": False,
+        "until": "",
+        "note": "",
+    }
+    reason = quota_blocked_reason(text)
+    signed_out = not account and "sign in to github" in text.lower()
+    if reason:
+        entry.update({"quota": "blocked", "blocked": True,
+                      "until": next_quota_reset(),
+                      "since": internet_stamp(),
+                      "note": reason})
+        log(f"profile {profile.name!r} ({account or 'unknown account'}): "
+            f"quota used up - {reason}")
+    elif signed_out:
+        entry.update({"quota": "unknown",
+                      "note": "not signed in to GitHub"})
+        log(f"profile {profile.name!r}: no GitHub login in this profile.")
+    else:
+        log(f"profile {profile.name!r} ({account or 'unknown account'}): "
+            f"Codespaces quota available.")
+    return entry
+
+
+def scan_quotas(args: argparse.Namespace, profiles: list[bp.Profile],
+                exe: Path) -> None:
+    """Check every profile and refresh the CSV before the pipeline starts."""
+    global LOG_PREFIX
+    log(f"checking the Codespaces quota of {len(profiles)} profile(s) ...")
+    for position, profile in enumerate(profiles, 1):
+        begin_profile(profile, position, len(profiles))
+        try:
+            entry = check_profile_quota(args, profile, exe)
+        except (CdpError, TimeoutError, RuntimeError, OSError) as error:
+            entry = {
+                "github_account": "",
+                "checked": internet_stamp(),
+                "quota": "unknown",
+                "blocked": False,
+                "until": "",
+                "note": f"check failed: {error}"[:300],
+            }
+            log(f"could not check the quota of profile {profile.name!r}: {error}")
+        QUOTA_STATE[profile.directory] = entry
+        save_quota_state()
+        write_quota_csv(quiet=True)
+    LOG_PREFIX = ""
+    write_quota_csv()
+    blocked = sum(1 for profile in profiles if quota_blocked_until(profile))
+    if blocked:
+        log(f"{blocked}/{len(profiles)} profile(s) are quota-blocked and will be "
+            f"skipped until the 1st of next month.")
+    else:
+        log("every checked profile still has Codespaces quota.")
+
+
+def daily_profiles(profiles: list[bp.Profile]) -> list[bp.Profile]:
+    """Every numbered daily profile, in number order (fallback: all profiles)."""
+    numbered = numbered_profiles(profiles)
+    if numbered:
+        return [numbered[number] for number in sorted(numbered)]
+    return unique_profiles(list(profiles))
+
+
 def ask_profile_spec(profiles: list[bp.Profile]) -> str | None:
     """Ask how many profiles to run, with Enter meaning 'all daily profiles'.
 
@@ -2517,7 +2876,7 @@ def run_one_profile(args: argparse.Namespace, profile: bp.Profile,
 
         stage = "opening the codespace"
         mode = open_codespace(page, args.repo, args.card, args.cdp_port)
-        entered_at = time.time()       # the one-hour timer starts here
+        entered_at = _clock()          # the one-hour timer starts here
         if args.debug:
             page.shot("02-codespace")
         if args.stop_after == "codespace":
@@ -2607,6 +2966,11 @@ def run_one_profile(args: argparse.Namespace, profile: bp.Profile,
 
         log(f"done - {url}")
         return 0, entered_at
+    except QuotaBlocked as error:
+        log(f"this account is quota-blocked: {error}")
+        mark_quota_blocked(profile, str(error))
+        diagnose_page(page)
+        return 1, None
     except (CdpError, TimeoutError, RuntimeError, OSError) as error:
         log(f"failed while {stage}: {error}")
         diagnose_page(page)
@@ -2647,7 +3011,7 @@ def begin_profile(profile: bp.Profile, position: int, total: int,
 
 
 def main(argv: list[str] | None = None) -> int:
-    global LOG_PREFIX, SHOT_SUBDIR
+    global LOG_PREFIX, SHOT_SUBDIR, QUOTA_STATE, QUOTA_PROFILES
 
     parser = argparse.ArgumentParser(
         description="Brave + GitHub Codespaces + webtop automation.",
@@ -2696,6 +3060,12 @@ def main(argv: list[str] | None = None) -> int:
                         help="leave the codespaces running (skip the one-hour stop)")
     parser.add_argument("--stop-only", action="store_true",
                         help="skip the deploy pipeline and stop the selected codespaces now")
+    parser.add_argument("--no-quota-scan", action="store_true",
+                        help="do not check every profile's Codespaces quota before the run "
+                             "(use the saved codespaces-quota.json)")
+    parser.add_argument("--quota-scan-only", action="store_true",
+                        help="check the Codespaces quota of every profile, write "
+                             "codespaces-quota.csv and exit")
     args = parser.parse_args(argv)
     if args.deploy is None:
         # --worker only shapes the default command; an explicit --deploy wins.
@@ -2714,9 +3084,15 @@ def main(argv: list[str] | None = None) -> int:
         parser.error(f"--loop-sleep must be minutes like 5-10 "
                      f"(got {args.loop_sleep!r})")
 
+    # The device clock is not trusted: get the real time first, then name the
+    # log file and evaluate the quota dates with it.
+    sync_internet_time()
     start_log()
     if LOG_FILE is not None:
         log(f"log file: {LOG_FILE}")
+    log(f"clock: {internet_stamp()}"
+        + ("" if _internet_epoch is not None
+           else " (device clock, internet time unavailable)"))
 
     bp.enable_dpi_awareness()
 
@@ -2726,6 +3102,13 @@ def main(argv: list[str] | None = None) -> int:
         return 2
 
     all_profiles = bp.load_profiles()
+    if args.quota_scan_only:
+        # Standalone status snapshot for another machine: no deployment, only
+        # one dashboard visit per profile and the CSV.
+        QUOTA_STATE = load_quota_state()
+        QUOTA_PROFILES = daily_profiles(all_profiles)
+        scan_quotas(args, QUOTA_PROFILES, exe)
+        return 0
     spec = args.profiles
     if spec is None and args.profile is None:
         # No flag given: ask how many profiles to run. Enter picks every
@@ -2770,15 +3153,28 @@ def main(argv: list[str] | None = None) -> int:
         return 0 if all(ok for _, ok in stop_results) else 1
 
     loops = args.loops
+    if loops is not None and loops < 0:
+        log("--loops must be 0 (endless) or a positive number.")
+        return 2
+
+    # Quota snapshot first (before the loop question): one dashboard visit per
+    # profile, then a CSV any other machine can read. Profiles whose free
+    # usage/budget is used up are skipped until the 1st of next month instead
+    # of being retried.
+    QUOTA_STATE = load_quota_state()
+    QUOTA_PROFILES = daily_profiles(all_profiles)
+    if args.no_quota_scan:
+        log(f"skipping the quota scan (--no-quota-scan); using {QUOTA_STATE_FILE.name}.")
+        write_quota_csv()
+    else:
+        scan_quotas(args, QUOTA_PROFILES, exe)
+
     if loops is None:
         if sys.stdin is not None and sys.stdin.isatty():
             print()
             loops = ask_loop_count()
         else:
             loops = 1
-    if loops < 0:
-        log("--loops must be 0 (endless) or a positive number.")
-        return 2
     endless = loops == 0             # 0 at the loop question = run forever
     multi = endless or loops > 1
     loop_label = "endless" if endless else str(loops)
@@ -2797,25 +3193,45 @@ def main(argv: list[str] | None = None) -> int:
         loop_index += 1
         if multi:
             log(f"=== loop {loop_index}/{loop_label} ===")
+
+        # A profile can be blocked by the scan or by the previous pass (GitHub
+        # reported the quota banner). The others keep running.
+        active = [profile for profile in chosen if not quota_blocked_until(profile)]
+        skipped = [profile for profile in chosen if quota_blocked_until(profile)]
+        if skipped:
+            labels = []
+            for profile in skipped:
+                account = (QUOTA_STATE.get(profile.directory) or {}).get("github_account")
+                labels.append(f"{profile.name!r}" + (f" ({account})" if account else ""))
+            log("skipping quota-blocked profile(s) until the monthly reset: "
+                + ", ".join(labels))
+        if not active:
+            log("every selected profile is quota-blocked; nothing to run until "
+                "the 1st of next month.")
+            return 0
+        pass_total = len(active)
+
         entered: dict[str, float] = {}
         failed_before_entry: list[bp.Profile] = []
         loop_results: list[tuple[bp.Profile, int]] = []
-        for position, profile in enumerate(chosen, 1):
-            begin_profile(profile, position, total,
+        for position, profile in enumerate(active, 1):
+            begin_profile(profile, position, pass_total,
                           loop_index if multi else None, loops)
             code, entered_at = run_one_profile(args, profile, exe)
 
             # A failed profile is retried before the summary says FAILED. Most
             # failures are timing (a codespace that was still booting, a tab
             # that closed while connecting), and a retry starts from a fresh
-            # page in the same profile.
+            # page in the same profile. A quota block is not retried: GitHub
+            # will refuse every attempt until the monthly reset.
             attempt = 1
-            while code != 0 and attempt <= args.retries:
+            while (code != 0 and attempt <= args.retries
+                   and not quota_blocked_until(profile)):
                 attempt += 1
                 log(f"profile {profile.name!r} failed; retry "
                     f"{attempt - 1}/{args.retries} in {args.retry_delay:g}s ...")
                 time.sleep(args.retry_delay)
-                begin_profile(profile, position, total,
+                begin_profile(profile, position, pass_total,
                               loop_index if multi else None, loops)
                 retry_code, retry_entered = run_one_profile(args, profile, exe)
                 if entered_at is None and retry_entered is not None:
@@ -2824,6 +3240,9 @@ def main(argv: list[str] | None = None) -> int:
             if attempt > 1:
                 log(f"profile {profile.name!r}: {'ok' if code == 0 else 'still failing'} "
                     f"after {attempt} attempts")
+            if code != 0 and quota_blocked_until(profile):
+                log(f"profile {profile.name!r} is quota-blocked; not retrying until "
+                    f"{quota_blocked_until(profile)}.")
 
             loop_results.append((profile, code))
             results.append((profile, code))
@@ -2832,7 +3251,9 @@ def main(argv: list[str] | None = None) -> int:
                 due = entered_at + args.stop_delay * 60.0
                 log(f"codespace timer: stop at {time.strftime('%H:%M', time.localtime(due))}"
                     f" ({args.stop_delay:g} min from now)")
-            elif code != 0:
+            elif code != 0 and not quota_blocked_until(profile):
+                # A quota-blocked account never started a codespace, so there
+                # is nothing to stop for it; the others are still stopped.
                 failed_before_entry.append(profile)
 
         LOG_PREFIX = ""
@@ -2866,7 +3287,7 @@ def main(argv: list[str] | None = None) -> int:
                 # half-started codespace from running the whole day.
                 log(f"failed profile(s) {', '.join(repr(p.name) for p in failed_before_entry)} "
                     f"never entered a codespace; their codespaces are stopped too.")
-                pending += [(time.time(), profile) for profile in failed_before_entry]
+                pending += [(_clock(), profile) for profile in failed_before_entry]
             pending.sort(key=lambda item: item[0])
 
             if args.keep_brave:
@@ -2901,7 +3322,7 @@ def main(argv: list[str] | None = None) -> int:
         LOG_PREFIX = ""
         pause = random.uniform(loop_sleep_min * 60.0, loop_sleep_max * 60.0)
         if pause > 0:
-            sleep_until(time.time() + pause,
+            sleep_until(_clock() + pause,
                         f"loop {loop_index + 1}/{loop_label}")
         else:
             log(f"starting loop {loop_index + 1}/{loop_label} ...")
@@ -2912,7 +3333,14 @@ def main(argv: list[str] | None = None) -> int:
         for profile in chosen:
             codes = [code for item, code in results if item is profile]
             failed = sum(1 for code in codes if code != 0)
-            state = "ok" if failed == 0 else f"FAILED {failed}/{len(codes)}"
+            blocked_until = quota_blocked_until(profile)
+            if not codes:
+                state = (f"skipped, quota blocked until {blocked_until}"
+                         if blocked_until else "not run")
+            elif blocked_until and failed:
+                state = f"quota blocked until {blocked_until}"
+            else:
+                state = "ok" if failed == 0 else f"FAILED {failed}/{len(codes)}"
             log(f"  {profile.name!r:<16} [{state}]")
 
     ok = all(code == 0 for _, code in results) and stop_failures == 0
