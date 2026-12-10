@@ -13,6 +13,13 @@ It drives one Brave profile at a time over the DevTools protocol:
 Several profiles can be run in one pass, with an optional loop over the whole
 program and a random pause between passes.
 
+Brave restores the tab of the previous run when a profile is entered again. A
+tab that survived the hard kill (`taskkill`) still shows up in the DevTools
+target list with its old URL, but its renderer is gone, so every command sent
+to it hangs. The script closes such a tab and opens a fresh dashboard instead
+of waiting out the socket timeout, and it suppresses the "restore pages"
+bubble at startup.
+
 ## Requirements
 
 - Windows 10/11

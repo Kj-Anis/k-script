@@ -502,9 +502,16 @@ class CdpError(RuntimeError):
     pass
 
 
+# A tab left over from an earlier run keeps its URL in /json/list but may have
+# no renderer (it came back after a hard kill or from Brave's session restore).
+# Every command sent to such a tab hangs, so it is probed with a short timeout
+# before it is trusted instead of waiting out the 120 s socket timeout.
+TAB_PROBE_TIMEOUT = 10.0
+
+
 class CdpPage:
-    def __init__(self, ws_url: str):
-        self.ws = WebSocket(ws_url)
+    def __init__(self, ws_url: str, timeout: float = 120.0):
+        self.ws = WebSocket(ws_url, timeout=timeout)
         self._id = 0
 
     def call(self, method: str, **params):
@@ -646,6 +653,43 @@ def activate_target(port: int, target_id: str) -> None:
         urllib.request.urlopen(f"http://127.0.0.1:{port}/json/activate/{target_id}", timeout=5).read()
     except Exception:
         pass
+
+
+def tab_responds(ws_url: str, timeout: float = TAB_PROBE_TIMEOUT) -> bool:
+    """True when the tab's renderer answers a trivial CDP call.
+
+    A tab that survived a hard kill (taskkill) or that Brave brought back from
+    the previous session still appears in /json/list with its old URL and
+    accepts the WebSocket handshake, but its renderer no longer exists. The
+    first command on it never gets a reply, which used to burn the full 120 s
+    socket timeout and fail the profile. A short probe separates a live tab
+    from a dead one."""
+    if not ws_url:
+        return False
+    try:
+        CdpPage(ws_url, timeout=timeout).call(
+            "Runtime.evaluate", expression="1", returnByValue=True)
+        return True
+    except (OSError, RuntimeError, CdpError, ValueError, TypeError):
+        return False
+
+
+def close_other_tabs(port: int, keep_id: str) -> None:
+    """Close every page except keep_id and wait until they are really gone."""
+    closed: set[str] = set()
+    for other in list_targets(port):
+        if other.get("type") == "page" and other["id"] != keep_id:
+            log(f"closing tab {other.get('url', '')[:60]!r}")
+            close_target(port, other["id"])
+            closed.add(other["id"])
+    # A github.dev tab that is still closing looks exactly like the editor the
+    # next step opens, and connecting to it fails with "WebSocket closed".
+    deadline = time.time() + 15
+    while closed and time.time() < deadline:
+        alive = {item.get("id") for item in list_targets(port)}
+        closed &= alive
+        if closed:
+            time.sleep(0.5)
 
 
 # --------------------------------------------------------------------------- #
@@ -803,8 +847,13 @@ def ensure_brave(port: int, profile_dir: str, exe: Path, allow_restart: bool) ->
         wait_for_brave_exit(timeout=10)
 
     log(f"Starting Brave (profile {profile_dir!r}, DevTools port {port}) ...")
+    # The previous instance is often terminated with taskkill, which makes
+    # Brave offer "restore pages" on the next start. The bubble steals the
+    # focus, so it is suppressed; the restored tabs themselves are handled by
+    # open_dashboard().
     subprocess.Popen(
-        [str(exe), f"--remote-debugging-port={port}", f"--profile-directory={profile_dir}", "about:blank"],
+        [str(exe), f"--remote-debugging-port={port}", f"--profile-directory={profile_dir}",
+         "--disable-session-crashed-bubble", "about:blank"],
         close_fds=True,
     )
     deadline = time.time() + 40
@@ -1231,12 +1280,29 @@ def open_dashboard(port: int, url: str, keep_tabs: bool) -> tuple[CdpPage, dict]
          if t.get("type") == "page" and t.get("url", "").split("#")[0].startswith(wanted)),
         None,
     )
+    if target is not None:
+        log(f"{url} is already open.")
+        # The tab is usually a leftover from the previous run: Brave restores
+        # the session when it starts, so the dashboard appears before the
+        # script opens it, and the profile was hard-killed a moment earlier.
+        # Close the other tabs first (the blank one from the launch usually
+        # sits in front and keeps the dashboard unloaded), show the dashboard,
+        # and trust it only when it actually answers.
+        if not keep_tabs:
+            close_other_tabs(port, target["id"])
+        activate_target(port, target["id"])
+        if not tab_responds(target.get("webSocketDebuggerUrl", "")):
+            log("the old dashboard tab is not responding; opening a fresh one.")
+            close_target(port, target["id"])
+            target = None
+
     if target is None:
         log(f"Opening {url} ...")
         target = create_target(port, url)
         reused = False
+        if not keep_tabs:
+            close_other_tabs(port, target["id"])
     else:
-        log(f"{url} is already open.")
         reused = True
 
     page = CdpPage(target["webSocketDebuggerUrl"])
@@ -1251,23 +1317,6 @@ def open_dashboard(port: int, url: str, keep_tabs: bool) -> tuple[CdpPage, dict]
         log("reloading the dashboard to get fresh status ...")
         page.call("Page.navigate", url=url)
         time.sleep(1.0)
-
-    if not keep_tabs:
-        closed: set[str] = set()
-        for other in list_targets(port):
-            if other.get("type") == "page" and other["id"] != target["id"]:
-                log(f"closing tab {other.get('url', '')[:60]!r}")
-                close_target(port, other["id"])
-                closed.add(other["id"])
-        # Wait until those tabs are really gone. A github.dev tab that is
-        # still closing looks exactly like the editor the next step opens, and
-        # connecting to it fails with "WebSocket closed".
-        deadline = time.time() + 15
-        while closed and time.time() < deadline:
-            alive = {item.get("id") for item in list_targets(port)}
-            closed &= alive
-            if closed:
-                time.sleep(0.5)
 
     wait_until(page, "document.readyState === 'complete'", timeout=60, what="page load")
     wait_until(page, "document.body && document.body.innerText.length > 200", timeout=60,
