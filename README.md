@@ -32,7 +32,6 @@ python brave_codespaces_auto.py --stop-delay 30 # stop 30 min after entry
 python brave_codespaces_auto.py --no-stop       # leave the codespaces running
 python brave_codespaces_auto.py --stop-only     # stop them now, no deploy
 python brave_codespaces_auto.py --quota-scan-only  # quota CSV only, no deploy
-python brave_codespaces_auto.py --no-quota-scan    # reuse the saved quota state
 ```
 
 The loop question also accepts `0` for endless mode. The deploy command uses the
@@ -41,9 +40,10 @@ codespace is grouped under one worker instead of a random hostname.
 
 ## Codespaces quota per profile
 
-Before the first pass the script opens `https://github.com/codespaces` once in
-every profile and reads GitHub's quota banner, then writes
-`codespaces-quota.csv` (and `codespaces-quota.json`) next to the script:
+The quota is checked per profile, when the profile is entered: the dashboard is
+opened for the deploy anyway, so the script reads GitHub's quota banner right
+there and writes `codespaces-quota.csv` (and `codespaces-quota.json`) next to
+the script. There is no separate scan pass over all profiles first.
 
 | column | meaning |
 | --- | --- |
@@ -59,13 +59,17 @@ A personal account gets 120 core-hours and 15 GB-month of storage per billing
 cycle. When that is used up (or a spending budget is reached) GitHub disables
 "Start" and shows *"You are out of monthly free usage or have exceeded your
 budget for Codespaces."* Such a profile is **skipped without retry** until the
-1st of the next month, and the other profiles keep running; if every selected
-profile is blocked the run stops with a message. `--quota-scan-only` produces
-the CSV on its own, and `--no-quota-scan` reuses the saved JSON without opening
-Brave.
+1st of the next month, and the other profiles keep running; the account is
+written to the CSV immediately. Once every profile has been visited this way,
+later passes and later runs read the saved status and skip the blocked profiles
+without opening Brave for them. If every selected profile is blocked the run
+stops with a message. `--quota-scan-only` collects the status of every profile
+on its own (no deploy) and writes the CSV.
 
 The CSV is portable, so it can be copied to another machine/VPS together with
-the scripts; deleting the JSON forces a fresh check.
+the scripts. When `codespaces-quota.json` is missing the script rebuilds the
+state from the CSV, so both files carry the same information; delete both to
+force a fresh check.
 
 The script does not trust the device clock: at startup (and every six hours) it
 reads the current time from the HTTP `Date` header of `api.github.com` /

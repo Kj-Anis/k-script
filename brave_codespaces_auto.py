@@ -87,18 +87,18 @@ What it does
    mirrored into logs/run-<date>-<time>.log, a failed step logs where it
    stopped and saves shots/<profile>/99-failed.png, and a codespace that was
    started but never entered is still stopped with the others.
-11. Before the first pass the script opens https://github.com/codespaces in
-   every profile once and reads GitHub's Codespaces quota banner, then writes
-   codespaces-quota.csv (one row per profile: Brave profile, GitHub account,
-   quota, skip-until, note) and codespaces-quota.json. A personal account gets
-   120 core-hours and 15 GB-month of storage per billing cycle; when that is
-   used up GitHub disables "Start" ("You are out of monthly free usage or have
-   exceeded your budget for Codespaces"). Such a profile is skipped - no retry,
-   no editor wait - until the 1st of the next month, while the other profiles
-   keep running. --quota-scan-only writes the CSV and exits, and
-   --no-quota-scan skips the check and reuses the saved JSON. The current time
-   is read from the internet (the HTTP Date header, UTC), not from the device
-   clock, so a wrong VPS clock cannot postpone the reset by a month.
+11. Each profile is checked when it is entered: the dashboard is opened anyway,
+   so the script reads GitHub's Codespaces quota banner right there. When the
+   free usage/budget is used up ("You are out of monthly free usage or have
+   exceeded your budget for Codespaces") the account is written to
+   codespaces-quota.csv/json as blocked until the 1st of the next month and
+   that profile is skipped - no retry, no editor wait - while the other profiles
+   keep running. An account with quota simply continues through the normal
+   pipeline. Later passes and later runs read the saved status and skip the
+   blocked profiles without opening Brave for them. --quota-scan-only only
+   collects the status of every profile and exits. The current time is read
+   from the internet (the HTTP Date header, UTC), not from the device clock, so
+   a wrong VPS clock cannot postpone the reset by a month.
 
 Usage
 -----
@@ -115,7 +115,6 @@ Usage
     python brave_codespaces_auto.py --no-stop        # leave the codespaces running
     python brave_codespaces_auto.py --stop-only      # stop them now, no deploy
     python brave_codespaces_auto.py --quota-scan-only  # quota CSV only, no deploy
-    python brave_codespaces_auto.py --no-quota-scan    # reuse the saved quota state
     python brave_codespaces_auto.py --worker rig2    # another Kryptex worker name
     python brave_codespaces_auto.py --keep-brave     # leave Brave open at the end
     python brave_codespaces_auto.py --retries 2      # retry a failed profile twice
@@ -1471,12 +1470,6 @@ def open_existing_codespace(page: CdpPage, repo: str,
 
 def open_codespace(page: CdpPage, repo: str, card: str, port: int) -> str:
     """Return 'existing' or 'template'."""
-    # GitHub disables the "Start" action when the account is out of quota, so
-    # clicking "Open in Browser" would do nothing and the editor wait would run
-    # for minutes. The banner is on the dashboard, so check it first.
-    reason = quota_blocked_reason(page_text(page))
-    if reason:
-        raise QuotaBlocked(reason)
     if wait_for_dashboard_choice(page, repo):
         log(f"Found an existing codespace for {repo!r}.")
         open_existing_codespace(page, repo)
@@ -2592,12 +2585,49 @@ class QuotaBlocked(RuntimeError):
     """GitHub refuses to start a codespace for this account (quota/budget)."""
 
 
+def state_from_csv() -> dict:
+    """Rebuild the quota state from the portable CSV.
+
+    The CSV is the file the script can be moved with, so it is also read when
+    codespaces-quota.json is missing (for example after copying only the CSV to
+    another VPS). Blocked rows keep their skip-until date."""
+    try:
+        with QUOTA_CSV.open("r", newline="", encoding="utf-8") as handle:
+            rows = list(csv.DictReader(handle))
+    except (OSError, csv.Error):
+        return {}
+    state: dict[str, dict] = {}
+    for row in rows:
+        directory = (row.get("brave_profile") or "").strip()
+        if not directory:
+            continue
+        quota = (row.get("codespace_quota") or "").strip().lower() or "unknown"
+        until = (row.get("skip_until") or "").strip()
+        blocked = quota == "blocked" and bool(until)
+        state[directory] = {
+            "github_account": (row.get("github_account") or "").strip(),
+            "checked": (row.get("checked_at") or "").strip(),
+            "quota": quota,
+            "blocked": blocked,
+            "until": until if blocked else "",
+            "note": (row.get("note") or "").strip(),
+        }
+    return state
+
+
 def load_quota_state() -> dict:
+    """Quota status per profile, from the JSON and the portable CSV.
+
+    The JSON is authoritative, but the CSV is read too: it is the file that is
+    copied to another machine, and it may be the only one that exists there."""
+    state = state_from_csv()
     try:
         data = json.loads(QUOTA_STATE_FILE.read_text(encoding="utf-8"))
     except (OSError, ValueError):
-        return {}
-    return data if isinstance(data, dict) else {}
+        data = None
+    if isinstance(data, dict):
+        state.update(data)      # a profile present in the JSON wins
+    return state
 
 
 def save_quota_state() -> None:
@@ -2622,6 +2652,8 @@ def write_quota_csv(quiet: bool = False) -> None:
         if blocked and entry.get("until") and today >= str(entry["until"]):
             blocked = False
         quota = "blocked" if blocked else (entry.get("quota") or "unknown")
+        if not blocked and quota == "blocked":
+            quota = "unknown"      # the monthly reset passed; not checked yet
         rows.append([
             profile.name,
             profile.directory,
@@ -2665,50 +2697,69 @@ def mark_quota_blocked(profile: bp.Profile, reason: str, account: str = "") -> N
         f"({entry.get('github_account') or 'unknown account'}) will be skipped.")
 
 
+def dashboard_account(page: CdpPage, text: str | None = None) -> str:
+    """The GitHub login signed in to this profile, from the dashboard page."""
+    account = (page.eval(
+        "(() => { var m = document.querySelector('meta[name=\"octolytics-actor-login\"]');"
+        " return m ? m.content : ''; })()"
+    ) or "").strip()
+    if account:
+        return account
+    text = text if text is not None else page_text(page)
+    match = re.search(r"Owned by ([A-Za-z0-9-]+)", text)
+    return match.group(1) if match else ""
+
+
+def check_dashboard_quota(page: CdpPage, profile: bp.Profile) -> None:
+    """Classify one profile from its already-open dashboard.
+
+    Called right after open_dashboard(), so no extra navigation is needed. A
+    quota banner marks the account as blocked until the next monthly reset and
+    raises QuotaBlocked; otherwise the account and an "ok" status are stored in
+    the CSV/JSON so later passes can skip without visiting the profile again."""
+    text = page_text(page)
+    account = dashboard_account(page, text)
+    reason = quota_blocked_reason(text)
+    if reason:
+        mark_quota_blocked(profile, reason, account)
+        raise QuotaBlocked(reason)
+
+    entry = QUOTA_STATE.setdefault(profile.directory, {})
+    entry.update({
+        "github_account": account or entry.get("github_account") or "",
+        "checked": internet_stamp(),
+        "until": "",
+        "blocked": False,
+    })
+    if not account and "sign in to github" in text.lower():
+        entry["quota"] = "unknown"
+        entry["note"] = "not signed in to GitHub"
+        log(f"profile {profile.name!r}: no GitHub login in this profile.")
+    else:
+        entry["quota"] = "ok"
+        entry["note"] = ""
+        log(f"profile {profile.name!r} ({account or 'unknown account'}): "
+            f"Codespaces quota available.")
+    save_quota_state()
+    write_quota_csv(quiet=True)
+
+
 def check_profile_quota(args: argparse.Namespace, profile: bp.Profile,
                         exe: Path) -> dict:
     """Open the dashboard in one profile and read its quota banner."""
     ensure_brave(args.cdp_port, profile.directory, exe,
                  allow_restart=not args.no_restart)
     page, _target = open_dashboard(args.cdp_port, args.url, args.keep_tabs)
-    text = page_text(page)
-    account = (page.eval(
-        "(() => { var m = document.querySelector('meta[name=\"octolytics-actor-login\"]');"
-        " return m ? m.content : ''; })()"
-    ) or "").strip()
-    if not account:
-        match = re.search(r"Owned by ([A-Za-z0-9-]+)", text)
-        account = match.group(1) if match else ""
-    entry = {
-        "github_account": account,
-        "checked": internet_stamp(),
-        "quota": "ok",
-        "blocked": False,
-        "until": "",
-        "note": "",
-    }
-    reason = quota_blocked_reason(text)
-    signed_out = not account and "sign in to github" in text.lower()
-    if reason:
-        entry.update({"quota": "blocked", "blocked": True,
-                      "until": next_quota_reset(),
-                      "since": internet_stamp(),
-                      "note": reason})
-        log(f"profile {profile.name!r} ({account or 'unknown account'}): "
-            f"quota used up - {reason}")
-    elif signed_out:
-        entry.update({"quota": "unknown",
-                      "note": "not signed in to GitHub"})
-        log(f"profile {profile.name!r}: no GitHub login in this profile.")
-    else:
-        log(f"profile {profile.name!r} ({account or 'unknown account'}): "
-            f"Codespaces quota available.")
-    return entry
+    try:
+        check_dashboard_quota(page, profile)
+    except QuotaBlocked:
+        pass          # check_dashboard_quota already marked the profile
+    return QUOTA_STATE.get(profile.directory) or {}
 
 
 def scan_quotas(args: argparse.Namespace, profiles: list[bp.Profile],
                 exe: Path) -> None:
-    """Check every profile and refresh the CSV before the pipeline starts."""
+    """Enter every profile, read its quota and refresh the CSV (--quota-scan-only)."""
     global LOG_PREFIX
     log(f"checking the Codespaces quota of {len(profiles)} profile(s) ...")
     for position, profile in enumerate(profiles, 1):
@@ -2874,6 +2925,13 @@ def run_one_profile(args: argparse.Namespace, profile: bp.Profile,
             log("stopping after the dashboard step.")
             return 0, entered_at
 
+        # The profile is entered first, then its quota is read from the
+        # dashboard that is already open. No quota left: record it in the CSV
+        # and skip this profile (the others keep running); quota available:
+        # continue with the normal pipeline.
+        stage = "checking the Codespaces quota"
+        check_dashboard_quota(page, profile)
+
         stage = "opening the codespace"
         mode = open_codespace(page, args.repo, args.card, args.cdp_port)
         entered_at = _clock()          # the one-hour timer starts here
@@ -2967,8 +3025,10 @@ def run_one_profile(args: argparse.Namespace, profile: bp.Profile,
         log(f"done - {url}")
         return 0, entered_at
     except QuotaBlocked as error:
+        # check_dashboard_quota already stored this in the CSV/JSON and logged
+        # the reset date; there is nothing to stop, because this profile never
+        # started a codespace.
         log(f"this account is quota-blocked: {error}")
-        mark_quota_blocked(profile, str(error))
         diagnose_page(page)
         return 1, None
     except (CdpError, TimeoutError, RuntimeError, OSError) as error:
@@ -3060,9 +3120,6 @@ def main(argv: list[str] | None = None) -> int:
                         help="leave the codespaces running (skip the one-hour stop)")
     parser.add_argument("--stop-only", action="store_true",
                         help="skip the deploy pipeline and stop the selected codespaces now")
-    parser.add_argument("--no-quota-scan", action="store_true",
-                        help="do not check every profile's Codespaces quota before the run "
-                             "(use the saved codespaces-quota.json)")
     parser.add_argument("--quota-scan-only", action="store_true",
                         help="check the Codespaces quota of every profile, write "
                              "codespaces-quota.csv and exit")
@@ -3157,17 +3214,22 @@ def main(argv: list[str] | None = None) -> int:
         log("--loops must be 0 (endless) or a positive number.")
         return 2
 
-    # Quota snapshot first (before the loop question): one dashboard visit per
-    # profile, then a CSV any other machine can read. Profiles whose free
-    # usage/budget is used up are skipped until the 1st of next month instead
-    # of being retried.
+    # Load the quota status saved by an earlier run: accounts that are blocked
+    # are skipped until the monthly reset without opening Brave at all. Every
+    # other profile is checked when it is entered (the dashboard is open
+    # anyway), so there is no separate scan pass before the pipeline.
     QUOTA_STATE = load_quota_state()
     QUOTA_PROFILES = daily_profiles(all_profiles)
-    if args.no_quota_scan:
-        log(f"skipping the quota scan (--no-quota-scan); using {QUOTA_STATE_FILE.name}.")
-        write_quota_csv()
+    if QUOTA_STATE:
+        save_quota_state()      # rebuild the JSON when it came from the CSV
+    write_quota_csv()
+    blocked_before = [p for p in chosen if quota_blocked_until(p)]
+    if blocked_before:
+        log(f"{len(blocked_before)} selected profile(s) are still quota-blocked "
+            f"from an earlier run and are skipped until the 1st of next month: "
+            + ", ".join(repr(p.name) for p in blocked_before))
     else:
-        scan_quotas(args, QUOTA_PROFILES, exe)
+        log("no selected profile is quota-blocked; each one is checked when entered.")
 
     if loops is None:
         if sys.stdin is not None and sys.stdin.isatty():
