@@ -24,14 +24,19 @@ From the repository root (or `cd cli` and drop the `cli/` prefix):
 
 ```bash
 export GH_TOKEN=ghp_xxx          # keeps the token out of history and ps
-python cli/codespaces_cli.py                 # deploy, then check it 60 min after entry
+python cli/codespaces_cli.py                 # deploy, then recycle until the quota is gone
 python cli/codespaces_cli.py --no-stop       # deploy, leave the codespace running
+python cli/codespaces_cli.py --max-cycles 3  # three checks, then exit
 ```
 
 One run is enough: the deploy is started detached inside `debian_gui`
 (`docker exec -d ... > /root/deploy.log`), so closing the SSH connection, the
 terminal or the script does not stop the miner. Only `docker compose down`, a
 codespace stop or GitHub's idle timeout ends it.
+
+The default run does not exit after the last pass: the check round below keeps
+recycling the accounts until GitHub reports the monthly quota as used up.
+Ctrl+C ends it; `--no-stop`, `--refresh` and `--max-cycles N` give a shorter run.
 
 ## Which account
 
@@ -87,6 +92,7 @@ python cli/codespaces_cli.py --stop-after codespace    # only start + ssh
 python cli/codespaces_cli.py --loops 3                 # three passes back to back
 python cli/codespaces_cli.py --loops 0                 # endless passes
 python cli/codespaces_cli.py --refresh                 # redeploy only the ones GitHub stopped
+python cli/codespaces_cli.py --max-cycles 3            # recycle for three checks, then exit
 python cli/codespaces_cli.py --quota-scan-only         # saved quota + state only
 python cli/codespaces_cli.py --no-stop --keepalive 20  # hold the idle timer off
 ```
@@ -106,6 +112,7 @@ python cli/codespaces_cli.py --no-stop --keepalive 20  # hold the idle timer off
 | `--clone URL` / `--deploy CMD` / `--worker NAME` | what runs inside `debian_gui` |
 | `--stop-after codespace\|terminal\|port\|deploy` | stop early (useful while tuning; `deploy` is the default) |
 | `--stop-delay MIN` / `--no-stop` | minutes after entry when the round checks the codespace (60), or leave it running |
+| `--max-cycles N` | stop the recycling round after N checks (`0` = endless, until the quota is used up) |
 | `--refresh` | redeploy the codespaces GitHub stopped early, leave the running ones alone |
 | `--loops N` | passes in a row (`0` = endless) |
 | `--keepalive MIN` | touch the codespace every N minutes so the idle timer never fires (needs `--no-stop`) |
@@ -133,7 +140,7 @@ continues. With `--loops` the whole account list runs again immediately; the rou
 runs **only on the last pass** — while another pass follows it would stop what the
 next pass starts again, so it is skipped with a log line.
 
-## The check round (default)
+## The recycling check round (default)
 
 GitHub's idle timeout normally stops a codespace about 30 minutes after the setup
 finishes, long before the hour, so the default round does not simply stop
@@ -143,15 +150,20 @@ that account was entered:
 | state at the check | what happens |
 | --- | --- |
 | stopped (`Shutdown`/`Stopped`) — the idle timeout closed it early | started again and `--deploy` is run, so the account keeps working |
-| running (`Available`) or still coming up | stopped, then the next account is checked |
+| running (`Available`) or still coming up | stopped, then started again as a fresh session (no session runs past its hour) |
 | `ShuttingDown` | waited out, then treated like stopped |
-| `Deleted`/`Failed`/`Archived` | skipped |
+| `Deleted`/`Failed`/`Archived` | dropped from the round |
 
-A redeployed session runs until GitHub's idle timeout stops it again; it does not
-get a second timer in the same round. `--no-stop` skips the round entirely.
-`--refresh` keeps only the first row: stopped codespaces are deployed again and
-running ones are left alone, so nothing is stopped. `--refresh` cannot be
-combined with `--no-stop` or `--stop-only`.
+Every session that is started again goes back into the queue with its own
+`--stop-delay` timer, so the round recycles the accounts until GitHub refuses a
+start because the monthly quota is used up (that account is marked blocked and
+dropped from the round). The round is **endless by default**: Ctrl+C ends it,
+`--max-cycles N` stops it after N checks, and `--no-stop` skips it entirely.
+
+`--refresh` keeps only the first row of the table: stopped codespaces are
+deployed again, running ones are left alone, and the round ends after one pass
+instead of recycling. `--refresh` cannot be combined with `--no-stop` or
+`--stop-only`.
 
 ## Quota, logs and state
 
@@ -161,6 +173,9 @@ when started from the repository root:
 
 - a `Start` rejected for quota is written as blocked until the 1st of the next
   month and skipped in later passes and runs;
+- the endless check round deliberately burns the monthly quota: every account is
+  redeployed until its `Start` is rejected, then it is marked blocked and
+  dropped from the round; `--max-cycles` bounds the run;
 - `--quota-scan-only` only reads the saved state;
 - logs go to `logs/cli-<date>-<time>.log`;
 - `--keepalive` runs after the summary and keeps touching the codespaces

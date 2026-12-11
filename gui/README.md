@@ -10,9 +10,11 @@ has to be clicked by hand:
 3. write `docker-compose.yml` and start the webtop container,
 4. wait for the forwarded port and open the remote desktop,
 5. clone the repository inside the container and start the deploy,
-6. on the last pass, check each profile's codespace once that profile's hour is
+6. on the last pass, recycle each profile's codespace once that profile's hour is
    up: one GitHub's idle timeout already stopped is deployed again, one that is
-   still running is stopped.
+   still running is stopped and started as a fresh session. The new session gets
+   its own hour, so this runs until the monthly quota is used up (Ctrl+C ends it,
+   `--max-cycles N` limits it).
 
 Everything here is browser UI automation. The browser-free REST/`gh` version of
 the same pipeline lives in [`../cli/`](../cli/README.md).
@@ -47,6 +49,7 @@ python gui/brave_codespaces_auto.py --profiles 1-4 --loops 3
 python gui/brave_codespaces_auto.py --loops 0       # endless passes (Ctrl+C stops)
 python gui/brave_codespaces_auto.py --worker rig2   # another Kryptex worker name
 python gui/brave_codespaces_auto.py --stop-delay 30 # check 30 min after entry
+python gui/brave_codespaces_auto.py --max-cycles 4  # four checks, then exit
 python gui/brave_codespaces_auto.py --no-stop       # leave the codespaces running
 python gui/brave_codespaces_auto.py --refresh       # only redeploy the ones GitHub stopped
 python gui/brave_codespaces_auto.py --stop-only     # stop them now, no deploy
@@ -71,6 +74,7 @@ is grouped under one worker instead of a random hostname.
 | `--stop-after dashboard\|codespace\|terminal\|port\|deploy` | stop early while tuning |
 | `--retries N` / `--retry-delay SEC` | retry a failed profile (default 1 retry, 20 s) |
 | `--stop-delay MIN` / `--no-stop` / `--refresh` | check-round behaviour (see below) |
+| `--max-cycles N` | stop the recycling round after N checks (`0` = endless, until the quota is used up) |
 | `--stop-only` / `--quota-scan-only` | maintenance runs without a deploy |
 
 ## The round after a pass
@@ -90,23 +94,25 @@ in timer order:
 | state at the check | what the round does |
 | --- | --- |
 | stopped (`Shutdown`/`Stopped`) | GitHub's idle timeout closed it early, so the codespace is **started again and deployed** and the account keeps mining |
-| running (`Active`, or still coming up) | the codespace is stopped (`Stop codespace` in the row menu) and the next profile is checked |
+| running (`Active`, or still coming up) | the hour is up, so the codespace is **stopped** (`Stop codespace` in the row menu) and **started again as a fresh session** |
 | `Shutting down` | waited out first, then handled like a stopped one |
-| no codespace | skipped; `--refresh` creates one instead |
+| no codespace | dropped from the round; `--refresh` creates one instead |
 
-The round runs **only on the last pass**. While another pass follows it would
-just stop or redeploy what the next pass starts again moments later, so it is
-skipped with a log line instead.
+Every session that is started again goes back into the queue with its own
+one-hour timer, so the round is **endless by default** and keeps recycling the
+profiles until GitHub reports the monthly quota as used up (that profile is
+marked quota-blocked and dropped from the round). `Ctrl+C` ends the round and
+`--max-cycles N` stops it after N checks. The round runs **only on the last
+pass**; while another pass follows it would just stop or redeploy what the next
+pass starts again moments later, so it is skipped with a log line instead.
 
-A redeployed session runs until GitHub's idle timeout stops it again; the same
-round does not give it a second timer. `--refresh` keeps only the first row of
-the table: a codespace GitHub already stopped is started and deployed, a
-codespace that is still running is left alone, so nothing is stopped.
-`--refresh` and `--no-stop` cannot be combined.
+`--refresh` keeps only the first row of the table: a codespace GitHub already
+stopped is started and deployed, a codespace that is still running is left
+alone, and the round ends after one pass instead of recycling. `--refresh` and
+`--no-stop` cannot be combined.
 
-Keep in mind that a codespace is billed while it runs, so keeping all of them
-alive burns the monthly 120 core-hours faster; the refresh round never starts a
-profile that is already running.
+Keep in mind that the endless round deliberately uses the monthly 120 core-hours
+as fast as possible; `--max-cycles` or `--no-stop` bound the run.
 
 ## Codespaces quota per profile
 

@@ -12,8 +12,9 @@ Both run the same pipeline per account: pick/create the codespace, start it,
 write `docker-compose.yml`, start the webtop container, wait for the forwarded
 port, clone the repository inside the container and start
 `CPU_PERCENT=75 WORKER=codespaces bash deploy-kryptex.sh` detached. Both share
-the loop and the hour-check round (stopped early -> deploy again, still running
--> stop) plus the quota bookkeeping.
+the loop and the recycling hour-check round (stopped early -> deploy again, still
+running -> stop and restart, endless until the monthly quota is used up) plus the
+quota bookkeeping.
 
 ## Layout
 

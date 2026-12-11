@@ -22,11 +22,13 @@ Pipeline per account
 5. wait for the forwarded port (default 6080), set it public, wait until the
    webtop answers,
 6. clone `--clone` inside the container and start `--deploy` detached,
-7. after the last pass, check every codespace `--stop-delay` minutes after it
+7. after the last pass, recycle every codespace `--stop-delay` minutes after it
    was entered: one that GitHub's idle timeout already stopped is deployed
-   again (so the account keeps working), one that is still running is stopped
-   and the next profile is handled. `--no-stop` skips the round, `--refresh`
-   only restarts the stopped ones and leaves the running ones alone.
+   again, one that is still running has used its hour and is stopped and
+   started as a fresh session. The new session goes back into the queue, so
+   this runs until the monthly quota is used up (Ctrl+C, or `--max-cycles N`).
+   `--no-stop` skips the round, `--refresh` only restarts the stopped ones and
+   leaves the running ones alone.
 
 One account
 -----------
@@ -34,6 +36,7 @@ The normal case this was written for is a single PAT and a single codespace
 (run from the repository root; `cd cli` drops the `cli/` prefix):
 
     python cli/codespaces_cli.py --token ghp_xxx
+    python cli/codespaces_cli.py --token ghp_xxx --max-cycles 3      # three checks
     python cli/codespaces_cli.py --token ghp_xxx --stop-after port   # no deploy
     python cli/codespaces_cli.py --token ghp_xxx --no-stop           # leave it running
 
@@ -922,31 +925,43 @@ def _settle(account: "Account", name: str,
 
 def recycle_round(args: argparse.Namespace,
                   entered: list[tuple[float, str, "Account"]]) -> bool:
-    """One check per codespace, `--stop-delay` minutes after it was entered.
+    """Recycle every codespace until GitHub refuses to start it (quota).
 
-    GitHub's idle timeout normally stops a codespace about 30 minutes after the
-    setup finishes, long before the hour is up. Such a profile is deployed
-    again so the account keeps mining; a codespace that is still running when
-    the hour is up is stopped instead and the next profile is checked.
+    Each codespace is checked `--stop-delay` minutes after it was entered
+    (default 60). GitHub's idle timeout normally stops a codespace about 30
+    minutes after the setup, so most checks find it stopped: it is deployed
+    again. A codespace that is still running has used its hour, so it is
+    stopped first. Either way a fresh session is started, its new entry time is
+    put back in the queue and the round keeps going, so the accounts mine until
+    GitHub reports the monthly quota as used up (that account is then marked
+    blocked and dropped from the round).
 
-    The redeployed session does not get a second timer in this round: it runs
-    until GitHub's idle timeout stops it again, and the next run (or pass)
-    starts it again. `--refresh` keeps the first half only: stopped ones are
-    deployed again and running ones are left alone.
+    Ctrl+C ends the round; `--max-cycles N` caps the number of checks.
+    `--refresh` keeps the first half only: stopped ones are deployed again,
+    running ones are left alone and the round ends after one pass.
     """
     if not entered:
         log("no codespace was entered; nothing to check.")
         return True
     pending = sorted(entered)
-    log(f"checking {len(pending)} codespace(s) {args.stop_delay:g} min after entry: "
-        f"already stopped -> deploy again, still running -> stop; Ctrl+C cancels.")
+    log(f"recycling {len(pending)} codespace(s) every {args.stop_delay:g} min: "
+        f"a session GitHub stopped early is deployed again, one that is still "
+        f"running has its hour and is restarted; the round runs until the quota "
+        f"is used up (Ctrl+C cancels"
+        + (f", --max-cycles {args.max_cycles}" if args.max_cycles else "") + ").")
     ok_all = True
-    redeployed = stopped = skipped = 0
-    for due, name, account in pending:
-        delay = due + args.stop_delay * 60.0 - time.time()
+    checks = redeployed = stopped = skipped = 0
+    while pending:
+        if args.max_cycles and checks >= args.max_cycles:
+            log(f"--max-cycles {args.max_cycles} reached; {len(pending)} "
+                f"codespace(s) still queued.")
+            break
+        due, name, account = pending.pop(0)
+        delay = due - time.time()
         if delay > 0:
             log(f"waiting {delay / 60:.1f} min before checking {name} ...")
             time.sleep(delay)
+        checks += 1
         try:
             _codespace, state = _settle(account, name)
         except ApiError as error:
@@ -954,35 +969,63 @@ def recycle_round(args: argparse.Namespace,
             ok_all = False
             continue
         if state in DEAD_STATES:
-            log(f"{name} is {state}; nothing can be deployed in it, skipping.")
+            log(f"{name} is {state}; nothing can be deployed in it, dropped from "
+                f"the round.")
             skipped += 1
             continue
         if state in RUNNING_STATES or state in PENDING_STATES:
-            log(f"{name} is still {state} after {args.stop_delay:g} min; stopping it.")
+            log(f"{name} is still {state} after {args.stop_delay:g} min; stopping it "
+                f"and starting a fresh session.")
             try:
                 stop_codespace(account.token, name)
                 stopped += 1
             except (ApiError, RuntimeError) as error:
                 log(f"could not stop {name}: {error}")
                 ok_all = False
-            continue
-        log(f"{name} is {state or 'stopped'}: the idle timeout closed it early; "
-            f"deploying again ...")
-        try:
-            result = run_pipeline(account, args, args.start_timeout)
+        else:
+            log(f"{name} is {state or 'stopped'}: the idle timeout closed it "
+                f"early; deploying again ...")
+
+        new_due = None
+        attempt = 0
+        while True:
+            attempt += 1
+            try:
+                result = run_pipeline(account, args, args.start_timeout)
+            except QuotaBlocked as error:
+                mark_quota_blocked(account.key, str(error), account.login)
+                log(f"{name}: the monthly quota is used up; dropped from the "
+                    f"round.")
+                break
+            except (ApiError, RuntimeError, TimeoutError) as error:
+                log(f"deploying {name} again failed: {error}")
+                if attempt <= args.retries:
+                    log(f"retry {attempt}/{args.retries} in "
+                        f"{args.retry_delay:g}s ...")
+                    time.sleep(args.retry_delay)
+                    continue
+                ok_all = False
+                break
             if result.ok:
                 mark_quota_ok(account.key, account.login)
                 redeployed += 1
-                log(f"deployed again: {name}")
+                if result.codespace:
+                    name = result.codespace
+                if result.entered_at is not None:
+                    new_due = result.entered_at + args.stop_delay * 60.0
+                    log(f"deployed again: {name} (next check in "
+                        f"{args.stop_delay:g} min)")
+                else:
+                    log(f"deployed again: {name}; no entry time, dropped from the "
+                        f"round.")
             else:
                 ok_all = False
-        except QuotaBlocked as error:
-            mark_quota_blocked(account.key, str(error), account.login)
-            ok_all = False
-        except (ApiError, RuntimeError, TimeoutError) as error:
-            log(f"deploying {name} again failed: {error}")
-            ok_all = False
-    log(f"round: {redeployed} deployed again, {stopped} stopped, {skipped} skipped")
+            break
+        if new_due is not None:
+            pending.append((new_due, name, account))
+            pending.sort()
+    log(f"round: {checks} check(s), {redeployed} deployed again, {stopped} "
+        f"stopped, {skipped} skipped.")
     return ok_all
 
 
@@ -1167,6 +1210,9 @@ def build_parser() -> argparse.ArgumentParser:
                              "running -> stop (only the last pass has a round)")
     parser.add_argument("--no-stop", action="store_true",
                         help="leave the codespace running")
+    parser.add_argument("--max-cycles", type=int, default=0,
+                        help="stop the recycling round after N codespace checks "
+                             "(0 = endless, until the monthly quota is used up)")
     parser.add_argument("--keepalive", type=float, default=0.0,
                         help="minutes between keepalive touches; keeps the webtop and "
                              "the miner alive past GitHub's idle timeout (0 = off, "
@@ -1202,6 +1248,8 @@ def main(argv: list[str] | None = None) -> int:
         parser.error("--worker must be letters, digits, dot, dash or underscore")
     if args.stop_delay < 0:
         parser.error("--stop-delay cannot be negative")
+    if args.max_cycles < 0:
+        parser.error("--max-cycles cannot be negative (0 = endless)")
     if args.refresh and args.no_stop:
         parser.error("--refresh and --no-stop contradict each other")
     if args.keepalive and not args.no_stop:
