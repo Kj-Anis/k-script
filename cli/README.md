@@ -1,0 +1,154 @@
+# Browser-free CLI (`cli/`)
+
+The same pipeline as [`../gui/`](../gui/README.md) — codespace -> docker ->
+webtop -> forwarded port -> clone + deploy — but without Brave, DevTools or any
+browser UI.
+
+GitHub is driven over the REST API; the setup steps run over `gh codespace ssh`,
+and the webtop commands over `docker exec`. One `--token` (or a token file
+written by `gui/brave_pat_tokens.py`) is enough.
+
+## Requirements
+
+- Python 3.9+ (standard library only)
+- the [`gh` CLI](https://cli.github.com) in `PATH` (the script passes the PAT as
+  `GH_TOKEN`, so no separate `gh auth login` is needed)
+- an SSH key registered on the account — `gh codespace ssh` offers to create one
+  on first use
+- a repository with a codespace (the default template is
+  `github/codespaces-jupyter`)
+
+## Quick start
+
+From the repository root (or `cd cli` and drop the `cli/` prefix):
+
+```bash
+export GH_TOKEN=ghp_xxx          # keeps the token out of history and ps
+python cli/codespaces_cli.py                 # deploy, stop 60 min after entry
+python cli/codespaces_cli.py --no-stop       # deploy, leave the codespace running
+```
+
+One run is enough: the deploy is started detached inside `debian_gui`
+(`docker exec -d ... > /root/deploy.log`), so closing the SSH connection, the
+terminal or the script does not stop the miner. Only `docker compose down`, a
+codespace stop or GitHub's idle timeout ends it.
+
+## Which account
+
+The token comes from one of:
+
+| source | how |
+| --- | --- |
+| `--token ghp_xxx` | a single PAT, used for every run |
+| `GH_TOKEN` / `GITHUB_TOKEN` | read only when no token file exists |
+| `--token-file codespaces-tokens.json` | the file `gui/brave_pat_tokens.py` writes, one entry per profile |
+| `--profile "Profile 4"` | pick one entry of the token file (key or profile name) |
+
+The default token file is `codespaces-tokens.json` in the current directory, then
+the repository root (where `gui/brave_pat_tokens.py` puts it), then next to this
+script. With several accounts in the file, each one is run in the same pass and
+gets its own quota entry (the key is the token-file key; for a single `--token`
+the key is the GitHub login).
+
+## Common commands
+
+```bash
+python cli/codespaces_cli.py --list                    # read-only overview
+python cli/codespaces_cli.py --stop-only               # stop the codespace now
+python cli/codespaces_cli.py --exec "docker ps"        # one command inside
+python cli/codespaces_cli.py --no-stop --port-wait 5   # quick deploy, no port wait
+python cli/codespaces_cli.py --stop-after port         # setup to webtop, no deploy
+python cli/codespaces_cli.py --stop-after codespace    # only start + ssh
+python cli/codespaces_cli.py --loops 3                 # three passes back to back
+python cli/codespaces_cli.py --loops 0                 # endless passes
+python cli/codespaces_cli.py --refresh                 # restart expired codespaces
+python cli/codespaces_cli.py --quota-scan-only         # saved quota + state only
+python cli/codespaces_cli.py --no-stop --keepalive 20  # hold the idle timer off
+```
+
+## Options
+
+| flag | meaning |
+| --- | --- |
+| `--token T` / `--token-file F` / `--profile P` | which account(s) to run |
+| `--codespace NAME` | use this codespace instead of picking one by `--repo` |
+| `--repo OWNER/REPO` | repository whose codespace is used/created (`github/codespaces-jupyter`) |
+| `--machine NAME` | machine type when a codespace has to be created |
+| `--no-create` | fail instead of creating a codespace |
+| `--idle-timeout MIN` | patch GitHub's idle timeout (max 240; `0` leaves it alone) |
+| `--start-timeout SEC` | how long to wait for `Available` after a start (600) |
+| `--port PORT` / `--port-wait SEC` / `--port-timeout SEC` / `--require-port` | forwarded-port handling (6080, 90 s, 900 s) |
+| `--clone URL` / `--deploy CMD` / `--worker NAME` | what runs inside `debian_gui` |
+| `--stop-after codespace\|terminal\|port\|deploy` | stop early (useful while tuning; `deploy` is the default) |
+| `--stop-delay MIN` / `--no-stop` | stop 60 min after entry, or leave it running |
+| `--refresh` | restart and redeploy codespaces GitHub already stopped |
+| `--loops N` | passes in a row (`0` = endless) |
+| `--keepalive MIN` | touch the codespace every N minutes so the idle timer never fires (needs `--no-stop`) |
+| `--retries N` / `--retry-delay SEC` | retry a failed account (1 retry, 20 s) |
+| `--list` / `--exec CMD` / `--stop-only` / `--quota-scan-only` | read-only or maintenance runs |
+| `--debug` / `--quiet` | remote command output / no console output |
+
+The deploy command defaults to
+`CPU_PERCENT=75 WORKER=codespaces bash deploy-kryptex.sh`, and `--worker` changes
+only the worker name. The clone defaults to `https://github.com/Kj-Anis/psm2.git`
+inside `/root/psm2`.
+
+## What a pass does
+
+1. find the codespace by `--repo` (create it when `--no-create` is not set),
+2. start it when GitHub stopped it, including waiting out `Shutting down`,
+3. wait for the state `Available` and for SSH,
+4. write `docker-compose.yml` and run `docker compose down` / `up -d`,
+5. wait for `debian_gui`, verify the webtop (`127.0.0.1:6080`),
+6. clone `--clone` inside the container,
+7. start `--deploy` detached (`/root/deploy.log` in the container).
+
+A failure is retried `--retries` times, then reported and the next account
+continues. With `--loops` the whole account list runs again immediately; the stop
+round runs **only on the last pass** — while another pass follows it would stop
+what the next pass starts again, so it is skipped with a log line. `--refresh`
+does the opposite of the stop round: a codespace GitHub already stopped is
+started again and deployed, one that is still running is left alone.
+`--refresh` cannot be combined with `--no-stop` or `--stop-only`.
+
+## Quota, logs and state
+
+Quota skipping, the internet clock and the `codespaces-quota.csv` / `.json`
+files behave like the browser version, and both folders share the same files
+when started from the repository root:
+
+- a `Start` rejected for quota is written as blocked until the 1st of the next
+  month and skipped in later passes and runs;
+- `--quota-scan-only` only reads the saved state;
+- logs go to `logs/cli-<date>-<time>.log`;
+- `--keepalive` runs after the summary and keeps touching the codespaces
+  (SSH, container, miner) so GitHub's idle timeout never fires; it needs
+  `--no-stop` and runs until Ctrl+C.
+
+## Forwarded port caveat
+
+GitHub only adds a port to the codespace tunnel when an editor client
+(VS Code/web) is attached or `.devcontainer/devcontainer.json` lists it in
+`forwardPorts`. Without a client, `gh codespace ports` stays empty and
+`https://NAME-PORT.app.github.dev` answers 404 even though the container is
+healthy. The CLI verifies the webtop from inside the codespace and continues with
+the deploy. For a public URL add:
+
+```json
+"forwardPorts": [6080],
+"portsAttributes": { "6080": { "visibility": "public" } }
+```
+
+to the devcontainer config and use `--require-port`. For a local URL:
+`gh codespace ports forward 6080:6080 -c NAME`.
+
+## Troubleshooting
+
+| symptom | cause / fix |
+| --- | --- |
+| `the gh CLI is required` | install `gh` and put it in `PATH` |
+| `token ... rejected` | the PAT is expired or lacks the `codespace` scope; create a new one with `gui/brave_pat_tokens.py` |
+| `repository ... is not visible with this token` | the account cannot see `--repo`; pass another `--repo` or `--codespace` |
+| SSH never answers | no SSH key registered for the account, or the codespace is still starting; check `gh codespace ssh -c NAME` by hand |
+| port 404 / empty `gh codespace ports` | see the forwarded port caveat above |
+| `no token in ...` | the token file is empty or `--profile` matches nothing |

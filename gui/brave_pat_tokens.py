@@ -20,8 +20,9 @@ code from --sudo-code, from a watched file (--sudo-code-file, drop the next code
 in whenever the script asks) or from the console prompt, types it, and continues
 on the token form.
 
-Tokens go to codespaces-tokens.json (git-ignored) next to the script. Only the
-first 12 characters are ever logged. Every new token is verified immediately
+Tokens go to codespaces-tokens.json (git-ignored) in the repository root, so the
+browser-free CLI (cli/codespaces_cli.py) reads the same file. Only the first 12
+characters are ever logged. Every new token is verified immediately
 against GET /user (which also yields the account name) and GET /user/codespaces
 (which proves the `codespace` scope), so a token that GitHub already rejects is
 reported before the file is trusted.
@@ -50,7 +51,9 @@ from pathlib import Path
 import brave_codespaces_auto as a
 import brave_profile_switch as bp
 
-TOKEN_FILE = Path(__file__).with_name("codespaces-tokens.json")
+# Shared with cli/codespaces_cli.py: the token file sits in the repository root
+# (one level above this folder) instead of next to this script.
+TOKEN_FILE = Path(__file__).resolve().parent.parent / "codespaces-tokens.json"
 TOKEN_URL = "https://github.com/settings/tokens/new?scopes={scopes}"
 API = "https://api.github.com"
 MASK_CHARS = 12
