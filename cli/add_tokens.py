@@ -1,0 +1,377 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""
+add_tokens.py
+=============
+
+Store GitHub personal access tokens by hand in `codespaces-tokens.json` - the
+same file `gui/brave_pat_tokens.py` writes and `cli/codespaces_cli.py` reads.
+
+Run it, tell it how many accounts you want to add, then paste one token per
+account. Every token is checked against GitHub before it is saved:
+
+    GET /user              -> the token is alive and names the account
+    GET /user/codespaces   -> the `codespace` scope works
+
+A rejected token is not written; the prompt repeats for that slot (press Enter
+to skip it). A token for an account that already has an entry updates that
+entry, so the file never grows a second record for the same login and
+`--profile` keeps working.
+
+Usage
+-----
+    python cli/add_tokens.py                  # interactive: count, then tokens
+    python cli/add_tokens.py --token ghp_...  # one token, no prompt
+    python cli/add_tokens.py --token ghp_a --token ghp_b
+    python cli/add_tokens.py --out other.json
+    python cli/add_tokens.py --note "vps rig2"
+
+The token input is hidden on a console; only the first 12 characters of a token
+are ever printed. The file is in `.gitignore` - treat it like a password file.
+"""
+
+from __future__ import annotations
+
+import argparse
+import getpass
+import json
+import re
+import sys
+import urllib.error
+import urllib.request
+from datetime import datetime, timezone
+from pathlib import Path
+
+API = "https://api.github.com"
+USER_AGENT = "codespaces-add-tokens/1.0"
+MASK_CHARS = 12
+MAX_ATTEMPTS = 5
+TOKEN_START = re.compile(r"^(gh[pousr]_|github_pat_)")
+
+
+def stamp() -> str:
+    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def log(message: str) -> None:
+    print(f"[add-tokens] {message}", flush=True)
+
+
+def mask(token: str) -> str:
+    return f"{token[:MASK_CHARS]}...({len(token)} chars)" if token else "-"
+
+
+# --------------------------------------------------------------------------- #
+# Token file
+# --------------------------------------------------------------------------- #
+
+def default_token_file() -> Path:
+    local = Path("codespaces-tokens.json")
+    if local.exists():
+        return local
+    return Path(__file__).resolve().parent.parent / "codespaces-tokens.json"
+
+
+def load_file(path: Path) -> dict:
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return {}
+    except (OSError, ValueError) as error:
+        raise SystemExit(f"could not read {path}: {error}") from None
+    if not isinstance(data, dict):
+        raise SystemExit(f"{path} does not contain a JSON object; not overwriting it")
+    return data
+
+
+def save_file(path: Path, data: dict) -> None:
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_suffix(path.suffix + ".tmp")
+        tmp.write_text(json.dumps(data, indent=2, sort_keys=True) + "\n",
+                       encoding="utf-8")
+        tmp.replace(path)
+    except OSError as error:
+        raise SystemExit(f"could not write {path}: {error}") from None
+
+
+# --------------------------------------------------------------------------- #
+# REST verification
+# --------------------------------------------------------------------------- #
+
+def api(token: str, path: str, timeout: float = 25.0) -> tuple[int, dict, str]:
+    """(status, lower-case headers, body); status 0 means a network failure."""
+    request = urllib.request.Request(
+        API + path,
+        headers={
+            "Authorization": f"Bearer {token}",
+            "Accept": "application/vnd.github+json",
+            "X-GitHub-Api-Version": "2022-11-28",
+            "User-Agent": USER_AGENT,
+        })
+    try:
+        with urllib.request.urlopen(request, timeout=timeout) as response:
+            return (response.status,
+                    {k.lower(): v for k, v in response.headers.items()},
+                    response.read().decode("utf-8", "replace"))
+    except urllib.error.HTTPError as error:
+        return (error.code,
+                {k.lower(): v for k, v in (error.headers or {}).items()},
+                error.read().decode("utf-8", "replace"))
+    except (urllib.error.URLError, OSError) as error:
+        return 0, {}, str(getattr(error, "reason", error))
+
+
+def message_of(body: str) -> str:
+    try:
+        return str((json.loads(body) or {}).get("message") or "")
+    except (ValueError, AttributeError):
+        return body.strip()[:120]
+
+
+def verify(token: str, timeout: float = 25.0) -> dict:
+    """Check a token the way the Codespaces work uses it."""
+    result = {"ok": False, "login": "", "scopes": "", "codespaces": "",
+              "error": "", "checked_at": stamp()}
+    status, headers, body = api(token, "/user", timeout)
+    if status == 0:
+        result["error"] = f"could not reach api.github.com: {message_of(body)}"
+        return result
+    if status != 200:
+        result["error"] = (f"GET /user -> HTTP {status}: "
+                           f"{message_of(body) or 'no message'}")
+        return result
+    try:
+        result["login"] = str((json.loads(body) or {}).get("login") or "")
+    except ValueError:
+        pass
+    result["scopes"] = headers.get("x-oauth-scopes", "")
+
+    status, _headers, body = api(token, "/user/codespaces?per_page=100", timeout)
+    if status == 0:
+        result["error"] = f"could not reach api.github.com: {message_of(body)}"
+        return result
+    if status != 200:
+        if status == 403:
+            result["error"] = ("GET /user/codespaces -> HTTP 403: the token lacks "
+                               "the `codespace` scope")
+        else:
+            result["error"] = (f"GET /user/codespaces -> HTTP {status}: "
+                               f"{message_of(body) or 'no message'}")
+        return result
+    try:
+        data = json.loads(body) or {}
+        chunk = data.get("codespaces") or []
+        states: dict[str, int] = {}
+        for item in chunk:
+            state = str(item.get("state") or "?")
+            states[state] = states.get(state, 0) + 1
+        total = data.get("total_count", len(chunk))
+        result["codespaces"] = f"{total}" + (
+            " (" + ", ".join(f"{k}={v}" for k, v in sorted(states.items())) + ")"
+            if states else "")
+    except (ValueError, AttributeError):
+        result["codespaces"] = ""
+    result["ok"] = bool(result["login"])
+    if not result["ok"]:
+        result["error"] = "GET /user returned no login"
+    return result
+
+
+# --------------------------------------------------------------------------- #
+# Recording a token
+# --------------------------------------------------------------------------- #
+
+def find_login(data: dict, login: str) -> str | None:
+    if not login:
+        return None
+    for key, record in data.items():
+        if str(record.get("login") or "").lower() == login.lower():
+            return key
+    return None
+
+
+def unique_key(data: dict, base: str) -> str:
+    if base not in data:
+        return base
+    suffix = 2
+    while f"{base}-{suffix}" in data:
+        suffix += 1
+    return f"{base}-{suffix}"
+
+
+def store(data: dict, token: str, check: dict, note: str) -> tuple[str, str]:
+    """Insert or update the record; returns (action, key)."""
+    login = check["login"]
+    key = find_login(data, login)
+    if key is None:
+        key = unique_key(data, login)
+        data[key] = {}
+    record = data[key]
+    previous = str(record.get("token") or "")
+    if previous == token:
+        action = "duplicate"
+    elif previous:
+        action = "updated"
+    else:
+        action = "added"
+
+    record.setdefault("profile", "")
+    record.setdefault("note", note)
+    record.setdefault("created_at", stamp())
+    record["token"] = token
+    record["login"] = login
+    if check["scopes"]:
+        record["scopes"] = check["scopes"]
+    record.setdefault("scopes", "")
+    record["codespaces"] = check["codespaces"]
+    record["checked_at"] = check["checked_at"]
+    record["state"] = "ok"
+    record.pop("error", None)
+    if action != "added":
+        record["updated_at"] = stamp()
+    return action, key
+
+
+# --------------------------------------------------------------------------- #
+# Interactive input
+# --------------------------------------------------------------------------- #
+
+def ask_count() -> int:
+    """How many tokens this run should ask for (0 stops)."""
+    while True:
+        try:
+            answer = input("How many accounts do you want to add? [1]: ").strip()
+        except EOFError:
+            return 0
+        if not answer:
+            return 1
+        if answer.lower() in ("q", "quit", "exit"):
+            return 0
+        try:
+            count = int(answer)
+        except ValueError:
+            log("enter a number, or press Enter for 1.")
+            continue
+        if count < 0 or count > 100:
+            log("choose between 0 and 100 (0 stops).")
+            continue
+        return count
+
+
+def read_token(prompt: str) -> str:
+    """One token from the console, hidden when the console allows it."""
+    if sys.stdin is not None and sys.stdin.isatty():
+        try:
+            return getpass.getpass(prompt).strip()
+        except (EOFError, OSError):
+            return ""
+    try:
+        return input(prompt).strip()
+    except EOFError:
+        return ""
+
+
+# --------------------------------------------------------------------------- #
+# CLI
+# --------------------------------------------------------------------------- #
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        description="Store GitHub PATs in codespaces-tokens.json, verified over "
+                    "the REST API (no browser).",
+        formatter_class=argparse.ArgumentDefaultsHelpFormatter)
+    parser.add_argument("--out", default=None,
+                        help="token file (default: codespaces-tokens.json in the "
+                             "current directory, else in the repository root)")
+    parser.add_argument("--token", dest="tokens", action="append", default=None,
+                        help="store this token without the interactive prompts "
+                             "(can be repeated)")
+    parser.add_argument("--note", default="manual",
+                        help="note for new entries")
+    parser.add_argument("--timeout", type=float, default=25.0,
+                        help="seconds per API request")
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    if args.timeout <= 0:
+        parser.error("--timeout must be positive")
+
+    path = Path(args.out).expanduser() if args.out else default_token_file()
+    data = load_file(path)
+    log(f"token file: {path} ({len(data)} entries)")
+    log("tokens are checked against api.github.com; nothing is saved unless "
+        "GitHub accepts it.")
+
+    if args.tokens:
+        sources: list[str | None] = list(args.tokens)
+        log(f"checking {len(sources)} token(s) from the command line.")
+    else:
+        count = ask_count()
+        if count <= 0:
+            log("nothing to do.")
+            return 0
+        sources = [None] * count
+
+    added = updated = duplicate = skipped = 0
+    total = len(sources)
+    for index, token in enumerate(sources, 1):
+        attempts = 0
+        while True:
+            if token is None:
+                token = read_token(
+                    f"Token {index}/{total} (hidden, paste and press Enter; "
+                    f"empty = skip): ")
+            if not token:
+                log(f"{index}/{total}: skipped.")
+                skipped += 1
+                break
+
+            if not TOKEN_START.match(token):
+                log(f"{index}/{total}: {mask(token)} does not look like a GitHub "
+                    f"token (ghp_... / github_pat_...); still checking it.")
+            log(f"{index}/{total}: checking {mask(token)} ...")
+            check = verify(token, args.timeout)
+            if check["ok"]:
+                action, key = store(data, token, check, args.note)
+                save_file(path, data)
+                log(f"{index}/{total}: ok - {check['login']}"
+                    + (f", scopes={check['scopes']}" if check["scopes"] else "")
+                    + (f", codespaces={check['codespaces']}"
+                       if check["codespaces"] else ""))
+                if action == "added":
+                    added += 1
+                    log(f"saved as {key!r}")
+                elif action == "updated":
+                    updated += 1
+                    log(f"updated the existing entry {key!r}")
+                else:
+                    duplicate += 1
+                    log(f"this token is already stored as {key!r}")
+                break
+
+            log(f"{index}/{total}: rejected - {check['error']}")
+            if args.tokens:
+                skipped += 1
+                break
+            attempts += 1
+            if attempts >= MAX_ATTEMPTS:
+                log(f"{index}/{total}: giving up after {attempts} tries.")
+                skipped += 1
+                break
+            token = None        # ask again for this slot
+
+    log(f"summary: {added} added, {updated} updated, {duplicate} already stored, "
+        f"{skipped} skipped; {len(data)} entries in {path}")
+    return 0 if skipped == 0 else 1
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except KeyboardInterrupt:
+        print("\n[add-tokens] interrupted.")
+        sys.exit(130)

@@ -41,7 +41,7 @@ The token comes from one of:
 | --- | --- |
 | `--token ghp_xxx` | a single PAT, used for every run |
 | `GH_TOKEN` / `GITHUB_TOKEN` | read only when no token file exists |
-| `--token-file codespaces-tokens.json` | the file `gui/brave_pat_tokens.py` writes, one entry per profile |
+| `--token-file codespaces-tokens.json` | the file `gui/brave_pat_tokens.py` or `add_tokens.py` writes, one entry per profile |
 | `--profile "Profile 4"` | pick one entry of the token file (key or profile name) |
 
 The default token file is `codespaces-tokens.json` in the current directory, then
@@ -49,6 +49,31 @@ the repository root (where `gui/brave_pat_tokens.py` puts it), then next to this
 script. With several accounts in the file, each one is run in the same pass and
 gets its own quota entry (the key is the token-file key; for a single `--token`
 the key is the GitHub login).
+
+## Adding tokens by hand (`add_tokens.py`)
+
+`add_tokens.py` stores PATs in the same file without Brave, for tokens you
+already have (for example from `github.com/settings/tokens`):
+
+```bash
+python cli/add_tokens.py                   # asks how many, then one token per line
+python cli/add_tokens.py --token ghp_xxx   # check and store one token directly
+```
+
+It asks **how many accounts** you want to add, then prompts for one token per
+account (the input is hidden; an empty Enter skips that slot). Every token is
+checked before it is written:
+
+| check | meaning |
+| --- | --- |
+| `GET /user` | the token is alive and names the account |
+| `GET /user/codespaces` | the `codespace` scope works |
+
+A rejected token is not written; the same slot is asked again (5 tries, then it
+is skipped). A token for an account that already has an entry updates that entry
+in place, so an entry created by `gui/brave_pat_tokens.py` keeps its `Profile N`
+key and `--profile` still finds it. The file is rewritten sorted and atomically,
+and only the first 12 characters of a token are printed.
 
 ## Common commands
 

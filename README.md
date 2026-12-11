@@ -24,6 +24,7 @@ gui/
   README.md                   usage, stop/refresh round, quota, tokens
 cli/
   codespaces_cli.py           browser-free pipeline over REST + gh + docker
+  add_tokens.py               store PATs by hand, verified over the REST API
   README.md                   usage, options, keepalive, forwarded-port caveat
 README.md                     this file
 ```
@@ -44,6 +45,9 @@ python gui/brave_codespaces_auto.py
 # create PATs for every signed-in profile (writes ../codespaces-tokens.json)
 python gui/brave_pat_tokens.py --profiles 1-50
 
+# or store existing tokens by hand: asks how many, checks each one, saves them
+python cli/add_tokens.py
+
 # browser-free version with those tokens
 $env:GH_TOKEN = "ghp_xxx"
 python cli/codespaces_cli.py --token-file codespaces-tokens.json
@@ -60,7 +64,7 @@ the examples) and are ignored by git:
 | path | written by | content |
 | --- | --- | --- |
 | `codespaces-quota.csv` / `.json` | both | per-account quota state and the monthly skip date |
-| `codespaces-tokens.json` | `gui/brave_pat_tokens.py` | one PAT per profile, read by `cli/codespaces_cli.py` |
+| `codespaces-tokens.json` | `gui/brave_pat_tokens.py`, `cli/add_tokens.py` | one PAT per profile, read by `cli/codespaces_cli.py` |
 | `logs/run-*.log` | GUI | mirrored console output of a browser run |
 | `logs/cli-*.log` | CLI | mirrored console output of a CLI run |
 | `shots/` | GUI | step screenshots (`--debug`), `99-failed.png` per failed profile |

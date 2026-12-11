@@ -190,6 +190,10 @@ in `.gitignore`. Only the first 12 characters of a token are ever logged. Treat 
 like a password file: anyone holding it can start, stop and exec into that
 account's codespaces.
 
+Tokens you already have can instead be stored by hand with
+[`../cli/add_tokens.py`](../cli/README.md), which checks each one against
+`GET /user` and `GET /user/codespaces` before writing the same file.
+
 ## Output files
 
 | path | content |

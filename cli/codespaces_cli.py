@@ -34,8 +34,8 @@ The normal case this was written for is a single PAT and a single codespace
     python cli/codespaces_cli.py --token ghp_xxx --stop-after port   # no deploy
     python cli/codespaces_cli.py --token ghp_xxx --no-stop           # leave it running
 
-More accounts (the `codespaces-tokens.json` written by gui/brave_pat_tokens.py,
-which lives in the repository root) work as well:
+More accounts (the `codespaces-tokens.json` written by gui/brave_pat_tokens.py or
+by cli/add_tokens.py, which lives in the repository root) work as well:
 
     python cli/codespaces_cli.py --token-file codespaces-tokens.json
     python cli/codespaces_cli.py --token-file codespaces-tokens.json --profile "Profile 4"
