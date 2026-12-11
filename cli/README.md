@@ -61,8 +61,8 @@ python cli/add_tokens.py --token ghp_xxx   # check and store one token directly
 ```
 
 It asks **how many accounts** you want to add, then prompts for one token per
-account (the input is hidden; an empty Enter skips that slot). Every token is
-checked before it is written:
+account (the token is echoed so the paste can be checked; an empty Enter skips
+that slot). Every token is checked before it is written:
 
 | check | meaning |
 | --- | --- |

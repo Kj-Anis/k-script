@@ -26,14 +26,14 @@ Usage
     python cli/add_tokens.py --out other.json
     python cli/add_tokens.py --note "vps rig2"
 
-The token input is hidden on a console; only the first 12 characters of a token
-are ever printed. The file is in `.gitignore` - treat it like a password file.
+The token is echoed as it is pasted, so a wrong paste can be seen before it is
+checked; only the first 12 characters are ever written to the log. The file is
+in `.gitignore` - treat it like a password file.
 """
 
 from __future__ import annotations
 
 import argparse
-import getpass
 import json
 import re
 import sys
@@ -260,12 +260,7 @@ def ask_count() -> int:
 
 
 def read_token(prompt: str) -> str:
-    """One token from the console, hidden when the console allows it."""
-    if sys.stdin is not None and sys.stdin.isatty():
-        try:
-            return getpass.getpass(prompt).strip()
-        except (EOFError, OSError):
-            return ""
+    """One token from the console; it is echoed so the paste can be checked."""
     try:
         return input(prompt).strip()
     except EOFError:
@@ -323,7 +318,7 @@ def main(argv: list[str] | None = None) -> int:
         while True:
             if token is None:
                 token = read_token(
-                    f"Token {index}/{total} (hidden, paste and press Enter; "
+                    f"Token {index}/{total} (paste and press Enter; "
                     f"empty = skip): ")
             if not token:
                 log(f"{index}/{total}: skipped.")
