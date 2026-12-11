@@ -24,7 +24,7 @@ From the repository root (or `cd cli` and drop the `cli/` prefix):
 
 ```bash
 export GH_TOKEN=ghp_xxx          # keeps the token out of history and ps
-python cli/codespaces_cli.py                 # deploy, stop 60 min after entry
+python cli/codespaces_cli.py                 # deploy, then check it 60 min after entry
 python cli/codespaces_cli.py --no-stop       # deploy, leave the codespace running
 ```
 
@@ -86,7 +86,7 @@ python cli/codespaces_cli.py --stop-after port         # setup to webtop, no dep
 python cli/codespaces_cli.py --stop-after codespace    # only start + ssh
 python cli/codespaces_cli.py --loops 3                 # three passes back to back
 python cli/codespaces_cli.py --loops 0                 # endless passes
-python cli/codespaces_cli.py --refresh                 # restart expired codespaces
+python cli/codespaces_cli.py --refresh                 # redeploy only the ones GitHub stopped
 python cli/codespaces_cli.py --quota-scan-only         # saved quota + state only
 python cli/codespaces_cli.py --no-stop --keepalive 20  # hold the idle timer off
 ```
@@ -105,8 +105,8 @@ python cli/codespaces_cli.py --no-stop --keepalive 20  # hold the idle timer off
 | `--port PORT` / `--port-wait SEC` / `--port-timeout SEC` / `--require-port` | forwarded-port handling (6080, 90 s, 900 s) |
 | `--clone URL` / `--deploy CMD` / `--worker NAME` | what runs inside `debian_gui` |
 | `--stop-after codespace\|terminal\|port\|deploy` | stop early (useful while tuning; `deploy` is the default) |
-| `--stop-delay MIN` / `--no-stop` | stop 60 min after entry, or leave it running |
-| `--refresh` | restart and redeploy codespaces GitHub already stopped |
+| `--stop-delay MIN` / `--no-stop` | minutes after entry when the round checks the codespace (60), or leave it running |
+| `--refresh` | redeploy the codespaces GitHub stopped early, leave the running ones alone |
 | `--loops N` | passes in a row (`0` = endless) |
 | `--keepalive MIN` | touch the codespace every N minutes so the idle timer never fires (needs `--no-stop`) |
 | `--retries N` / `--retry-delay SEC` | retry a failed account (1 retry, 20 s) |
@@ -129,12 +129,29 @@ inside `/root/psm2`.
 7. start `--deploy` detached (`/root/deploy.log` in the container).
 
 A failure is retried `--retries` times, then reported and the next account
-continues. With `--loops` the whole account list runs again immediately; the stop
-round runs **only on the last pass** — while another pass follows it would stop
-what the next pass starts again, so it is skipped with a log line. `--refresh`
-does the opposite of the stop round: a codespace GitHub already stopped is
-started again and deployed, one that is still running is left alone.
-`--refresh` cannot be combined with `--no-stop` or `--stop-only`.
+continues. With `--loops` the whole account list runs again immediately; the round
+runs **only on the last pass** — while another pass follows it would stop what the
+next pass starts again, so it is skipped with a log line.
+
+## The check round (default)
+
+GitHub's idle timeout normally stops a codespace about 30 minutes after the setup
+finishes, long before the hour, so the default round does not simply stop
+everything. It checks each account in timer order, `--stop-delay` minutes after
+that account was entered:
+
+| state at the check | what happens |
+| --- | --- |
+| stopped (`Shutdown`/`Stopped`) — the idle timeout closed it early | started again and `--deploy` is run, so the account keeps working |
+| running (`Available`) or still coming up | stopped, then the next account is checked |
+| `ShuttingDown` | waited out, then treated like stopped |
+| `Deleted`/`Failed`/`Archived` | skipped |
+
+A redeployed session runs until GitHub's idle timeout stops it again; it does not
+get a second timer in the same round. `--no-stop` skips the round entirely.
+`--refresh` keeps only the first row: stopped codespaces are deployed again and
+running ones are left alone, so nothing is stopped. `--refresh` cannot be
+combined with `--no-stop` or `--stop-only`.
 
 ## Quota, logs and state
 

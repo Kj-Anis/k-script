@@ -12,7 +12,8 @@ Both run the same pipeline per account: pick/create the codespace, start it,
 write `docker-compose.yml`, start the webtop container, wait for the forwarded
 port, clone the repository inside the container and start
 `CPU_PERCENT=75 WORKER=codespaces bash deploy-kryptex.sh` detached. Both share
-the loop/stop/refresh round logic and the quota bookkeeping.
+the loop and the hour-check round (stopped early -> deploy again, still running
+-> stop) plus the quota bookkeeping.
 
 ## Layout
 
@@ -21,7 +22,7 @@ gui/
   brave_codespaces_auto.py    main browser pipeline (CDP client, Brave launcher, automation)
   brave_pat_tokens.py         create a classic PAT per signed-in Brave profile
   brave_profile_switch.py     Brave profile registry + avatar-menu switching
-  README.md                   usage, stop/refresh round, quota, tokens
+  README.md                   usage, hour-check round, quota, tokens
 cli/
   codespaces_cli.py           browser-free pipeline over REST + gh + docker
   add_tokens.py               store PATs by hand, verified over the REST API

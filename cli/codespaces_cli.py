@@ -22,8 +22,11 @@ Pipeline per account
 5. wait for the forwarded port (default 6080), set it public, wait until the
    webtop answers,
 6. clone `--clone` inside the container and start `--deploy` detached,
-7. after the last pass, stop the codespace `--stop-delay` minutes after it was
-   entered (or leave it with --no-stop, or restart expired ones with --refresh).
+7. after the last pass, check every codespace `--stop-delay` minutes after it
+   was entered: one that GitHub's idle timeout already stopped is deployed
+   again (so the account keeps working), one that is still running is stopped
+   and the next profile is handled. `--no-stop` skips the round, `--refresh`
+   only restarts the stopped ones and leaves the running ones alone.
 
 One account
 -----------
@@ -902,26 +905,84 @@ def run_pipeline(account: Account, args: argparse.Namespace,
     return PipelineResult(True, entered_at, name, url)
 
 
-def stop_round(args: argparse.Namespace,
-               entered: list[tuple[float, str, "Account"]]) -> bool:
+def _settle(account: "Account", name: str,
+            timeout: float = 300.0) -> tuple[dict, str]:
+    """The codespace as it is now, waiting out an asynchronous shutdown."""
+    codespace = get_codespace(account.token, name)
+    state = state_of(codespace)
+    if state in SHUTTING_DOWN_STATES:
+        log(f"{name} is {state}; waiting for the shutdown to finish ...")
+        deadline = time.time() + timeout
+        while state in SHUTTING_DOWN_STATES and time.time() < deadline:
+            time.sleep(5)
+            codespace = get_codespace(account.token, name)
+            state = state_of(codespace)
+    return codespace, state
+
+
+def recycle_round(args: argparse.Namespace,
+                  entered: list[tuple[float, str, "Account"]]) -> bool:
+    """One check per codespace, `--stop-delay` minutes after it was entered.
+
+    GitHub's idle timeout normally stops a codespace about 30 minutes after the
+    setup finishes, long before the hour is up. Such a profile is deployed
+    again so the account keeps mining; a codespace that is still running when
+    the hour is up is stopped instead and the next profile is checked.
+
+    The redeployed session does not get a second timer in this round: it runs
+    until GitHub's idle timeout stops it again, and the next run (or pass)
+    starts it again. `--refresh` keeps the first half only: stopped ones are
+    deployed again and running ones are left alone.
+    """
     if not entered:
-        log("no codespace was entered; nothing to stop.")
+        log("no codespace was entered; nothing to check.")
         return True
     pending = sorted(entered)
-    log(f"stopping {len(pending)} codespace(s) {args.stop_delay:g} min after entry; "
-        f"Ctrl+C to cancel.")
+    log(f"checking {len(pending)} codespace(s) {args.stop_delay:g} min after entry: "
+        f"already stopped -> deploy again, still running -> stop; Ctrl+C cancels.")
     ok_all = True
+    redeployed = stopped = skipped = 0
     for due, name, account in pending:
         delay = due + args.stop_delay * 60.0 - time.time()
         if delay > 0:
-            log(f"sleeping {delay / 60:.1f} min before stopping {name} ...")
+            log(f"waiting {delay / 60:.1f} min before checking {name} ...")
             time.sleep(delay)
         try:
-            stop_codespace(account.token, name)
-            log(f"stopped {name}")
-        except (ApiError, RuntimeError) as error:
-            log(f"could not stop {name}: {error}")
+            _codespace, state = _settle(account, name)
+        except ApiError as error:
+            log(f"could not read {name}: {error}")
             ok_all = False
+            continue
+        if state in DEAD_STATES:
+            log(f"{name} is {state}; nothing can be deployed in it, skipping.")
+            skipped += 1
+            continue
+        if state in RUNNING_STATES or state in PENDING_STATES:
+            log(f"{name} is still {state} after {args.stop_delay:g} min; stopping it.")
+            try:
+                stop_codespace(account.token, name)
+                stopped += 1
+            except (ApiError, RuntimeError) as error:
+                log(f"could not stop {name}: {error}")
+                ok_all = False
+            continue
+        log(f"{name} is {state or 'stopped'}: the idle timeout closed it early; "
+            f"deploying again ...")
+        try:
+            result = run_pipeline(account, args, args.start_timeout)
+            if result.ok:
+                mark_quota_ok(account.key, account.login)
+                redeployed += 1
+                log(f"deployed again: {name}")
+            else:
+                ok_all = False
+        except QuotaBlocked as error:
+            mark_quota_blocked(account.key, str(error), account.login)
+            ok_all = False
+        except (ApiError, RuntimeError, TimeoutError) as error:
+            log(f"deploying {name} again failed: {error}")
+            ok_all = False
+    log(f"round: {redeployed} deployed again, {stopped} stopped, {skipped} skipped")
     return ok_all
 
 
@@ -933,12 +994,11 @@ def refresh_round(args: argparse.Namespace,
     ok_all = True
     for _due, name, account in sorted(entered):
         try:
-            codespace = get_codespace(account.token, name)
+            _codespace, state = _settle(account, name)
         except ApiError as error:
             log(f"could not read {name}: {error}")
             ok_all = False
             continue
-        state = state_of(codespace)
         if state in RUNNING_STATES or state in PENDING_STATES:
             log(f"{name} is still {state}; leaving it running.")
             continue
@@ -1102,8 +1162,9 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--retry-delay", type=float, default=20.0,
                         help="seconds before a retry starts")
     parser.add_argument("--stop-delay", type=float, default=60.0,
-                        help="minutes after entry before the codespace is stopped "
-                             "(only the last pass stops)")
+                        help="minutes after entry before the round checks the "
+                             "codespace: stopped early -> deploy again, still "
+                             "running -> stop (only the last pass has a round)")
     parser.add_argument("--no-stop", action="store_true",
                         help="leave the codespace running")
     parser.add_argument("--keepalive", type=float, default=0.0,
@@ -1111,8 +1172,8 @@ def build_parser() -> argparse.ArgumentParser:
                              "the miner alive past GitHub's idle timeout (0 = off, "
                              "requires --no-stop)")
     parser.add_argument("--refresh", action="store_true",
-                        help="restart codespaces GitHub already stopped instead of "
-                             "stopping the expired ones")
+                        help="only deploy again the codespaces GitHub stopped early; "
+                             "leave the ones that are still running alone")
     parser.add_argument("--stop-only", action="store_true",
                         help="stop the selected codespace(s) now")
     parser.add_argument("--quota-scan-only", action="store_true",
@@ -1269,7 +1330,7 @@ def main(argv: list[str] | None = None) -> int:
                 if result.entered_at is not None:
                     entered.append((result.entered_at, result.codespace, account))
                     due = result.entered_at + args.stop_delay * 60.0
-                    log(f"codespace timer: stop at "
+                    log(f"codespace timer: check at "
                         f"{time.strftime('%H:%M', time.localtime(due))} "
                         f"({args.stop_delay:g} min from now)")
             else:
@@ -1282,16 +1343,16 @@ def main(argv: list[str] | None = None) -> int:
         if args.no_stop:
             log("--no-stop: the codespace is left running.")
         elif more_passes:
-            log(f"skipping the stop round: loop {loop_index + 1}/{loop_label} "
+            log(f"skipping the round: loop {loop_index + 1}/{loop_label} "
                 f"restarts what GitHub stopped in the meantime.")
         elif args.refresh:
             if not refresh_round(args, entered):
                 round_failures += 1
         elif entered:
-            if not stop_round(args, entered):
+            if not recycle_round(args, entered):
                 round_failures += 1
         else:
-            log("no codespace was entered; nothing to stop.")
+            log("no codespace was entered; nothing to check.")
 
         if not endless and loop_index >= args.loops:
             break
@@ -1302,7 +1363,7 @@ def main(argv: list[str] | None = None) -> int:
 
     failed_total = sum(1 for _, code in results if code != 0)
     log(f"summary: {len(results) - failed_total} ok, {failed_total} failed"
-        + (f", {round_failures} stop-round failure(s)" if round_failures else ""))
+        + (f", {round_failures} round failure(s)" if round_failures else ""))
     if args.keepalive and entered:
         keepalive_loop(args, entered)
     return 0 if failed_total == 0 and round_failures == 0 else 1

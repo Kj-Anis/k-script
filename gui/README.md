@@ -10,7 +10,9 @@ has to be clicked by hand:
 3. write `docker-compose.yml` and start the webtop container,
 4. wait for the forwarded port and open the remote desktop,
 5. clone the repository inside the container and start the deploy,
-6. on the last pass, wait out each profile's hour and stop the codespace again.
+6. on the last pass, check each profile's codespace once that profile's hour is
+   up: one GitHub's idle timeout already stopped is deployed again, one that is
+   still running is stopped.
 
 Everything here is browser UI automation. The browser-free REST/`gh` version of
 the same pipeline lives in [`../cli/`](../cli/README.md).
@@ -19,7 +21,7 @@ the same pipeline lives in [`../cli/`](../cli/README.md).
 
 | file | what it is |
 | --- | --- |
-| `brave_codespaces_auto.py` | the pipeline: CDP client, Brave launcher, dashboard/editor/terminal automation, quota, loops, stop round |
+| `brave_codespaces_auto.py` | the pipeline: CDP client, Brave launcher, dashboard/editor/terminal automation, quota, loops, check round |
 | `brave_pat_tokens.py` | creates a classic GitHub PAT (no expiration, `codespace` scope) through each signed-in Brave profile and verifies it over REST |
 | `brave_profile_switch.py` | reads Brave's profile registry and switches profiles by clicking the avatar menu; also a standalone tool |
 
@@ -44,9 +46,9 @@ python gui/brave_codespaces_auto.py --profile 3     # one profile only
 python gui/brave_codespaces_auto.py --profiles 1-4 --loops 3
 python gui/brave_codespaces_auto.py --loops 0       # endless passes (Ctrl+C stops)
 python gui/brave_codespaces_auto.py --worker rig2   # another Kryptex worker name
-python gui/brave_codespaces_auto.py --stop-delay 30 # stop 30 min after entry
+python gui/brave_codespaces_auto.py --stop-delay 30 # check 30 min after entry
 python gui/brave_codespaces_auto.py --no-stop       # leave the codespaces running
-python gui/brave_codespaces_auto.py --refresh       # restart the ones GitHub stopped
+python gui/brave_codespaces_auto.py --refresh       # only redeploy the ones GitHub stopped
 python gui/brave_codespaces_auto.py --stop-only     # stop them now, no deploy
 python gui/brave_codespaces_auto.py --quota-scan-only  # quota CSV only, no deploy
 ```
@@ -68,7 +70,7 @@ is grouped under one worker instead of a random hostname.
 | `--clone URL` / `--deploy CMD` | what runs inside the webtop (`--clone "" --deploy ""` skips the repo step) |
 | `--stop-after dashboard\|codespace\|terminal\|port\|deploy` | stop early while tuning |
 | `--retries N` / `--retry-delay SEC` | retry a failed profile (default 1 retry, 20 s) |
-| `--stop-delay MIN` / `--no-stop` / `--refresh` | stop round behaviour (see below) |
+| `--stop-delay MIN` / `--no-stop` / `--refresh` | check-round behaviour (see below) |
 | `--stop-only` / `--quota-scan-only` | maintenance runs without a deploy |
 
 ## The round after a pass
@@ -82,22 +84,24 @@ second pass starts it again before deploying, so every pass gives every account
 a fresh session.
 
 Every profile has its own one-hour timer that starts when its codespace is
-entered. On the last pass the script re-enters the profiles whose hour is up:
+entered. On the last pass the script re-enters the profiles whose hour is up,
+in timer order:
 
-| mode | what the round does |
+| state at the check | what the round does |
 | --- | --- |
-| default | stops the codespace of every expired profile (`Stop codespace` in the row menu) |
-| `--refresh` | the opposite: a codespace GitHub already stopped is **started again and deployed**, a codespace that is still running is left alone |
-| `--no-stop` | no round at all; the codespaces are left to GitHub's idle timeout |
+| stopped (`Shutdown`/`Stopped`) | GitHub's idle timeout closed it early, so the codespace is **started again and deployed** and the account keeps mining |
+| running (`Active`, or still coming up) | the codespace is stopped (`Stop codespace` in the row menu) and the next profile is checked |
+| `Shutting down` | waited out first, then handled like a stopped one |
+| no codespace | skipped; `--refresh` creates one instead |
 
 The round runs **only on the last pass**. While another pass follows it would
-just stop the codespaces that the next pass starts again moments later, so it is
+just stop or redeploy what the next pass starts again moments later, so it is
 skipped with a log line instead.
 
-`--refresh` is meant for a single pass or for accounts whose idle timeout stops
-the codespace before the next pass reaches them: instead of a profile sitting
-dead until the loop comes around again, it is brought back as soon as its hour is
-up. A half-stopped row ("Shutting down") is waited out first, then started.
+A redeployed session runs until GitHub's idle timeout stops it again; the same
+round does not give it a second timer. `--refresh` keeps only the first row of
+the table: a codespace GitHub already stopped is started and deployed, a
+codespace that is still running is left alone, so nothing is stopped.
 `--refresh` and `--no-stop` cannot be combined.
 
 Keep in mind that a codespace is billed while it runs, so keeping all of them
