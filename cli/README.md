@@ -11,8 +11,12 @@ written by `gui/brave_pat_tokens.py`) is enough.
 ## Requirements
 
 - Python 3.9+ (standard library only)
-- the [`gh` CLI](https://cli.github.com) in `PATH` (the script passes the PAT as
-  `GH_TOKEN`, so no separate `gh auth login` is needed)
+- the [`gh` CLI](https://cli.github.com) (the script passes the PAT as
+  `GH_TOKEN`, so no separate `gh auth login` is needed). It is looked up in
+  `GH_BIN`, then `PATH`, then the usual install folders
+  (`%LOCALAPPDATA%\GitHubCLI\bin`, `%PROGRAMFILES%\GitHub CLI`, and the portable
+  `G:\win-apps\Github-Cli\bin`); `--gh PATH` picks a specific one:
+  `winget install --id GitHub.cli -e` or a portable release zip works.
 - an SSH key registered on the account — `gh codespace ssh` offers to create one
   on first use
 - a repository with a codespace (the default template is
@@ -103,6 +107,7 @@ python cli/codespaces_cli.py --no-stop --keepalive 20  # hold the idle timer off
 | flag | meaning |
 | --- | --- |
 | `--token T` / `--token-file F` / `--profile P` | which account(s) to run |
+| `--gh PATH` | which `gh` binary to use (default: `GH_BIN`, `PATH`, then the install folders) |
 | `--codespace NAME` | use this codespace instead of picking one by `--repo` |
 | `--repo OWNER/REPO` | repository whose codespace is used/created (`github/codespaces-jupyter`) |
 | `--machine NAME` | machine type when a codespace has to be created |

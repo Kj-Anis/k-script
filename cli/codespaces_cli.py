@@ -49,10 +49,11 @@ by cli/add_tokens.py, which lives in the repository root) work as well:
 
 Requirements
 ------------
-Python 3.9+ (standard library only) and the `gh` CLI in PATH, authenticated by
-the PAT itself (the script passes the token as GH_TOKEN to `gh`).  `gh
-codespace ssh` also needs an SSH key that is registered on the account; gh
-offers to create one on first use.
+Python 3.9+ (standard library only) and the `gh` CLI, authenticated by the PAT
+itself (the script passes the token as GH_TOKEN to `gh`). `gh` is looked up in
+GH_BIN, then PATH, then the usual install folders; `--gh PATH` picks one
+explicitly. `gh codespace ssh` also needs an SSH key that is registered on the
+account; gh offers to create one on first use.
 """
 
 from __future__ import annotations
@@ -115,11 +116,48 @@ LOGS_DIR = Path.cwd() / "logs"
 QUOTA_CSV = Path.cwd() / "codespaces-quota.csv"
 QUOTA_STATE_FILE = Path.cwd() / "codespaces-quota.json"
 
+# Portable gh on this workstation (G:\win-apps\Github-Cli\bin\gh.exe).
+PORTABLE_GH_DIR = Path(r"G:\win-apps\Github-Cli")
+
 LOG_FILE: Path | None = None
 QUIET = False
 QUOTA_STATE: dict[str, dict] = {}
 
-_GH = shutil.which("gh") or shutil.which("gh.exe")
+def find_gh() -> str | None:
+    """The gh CLI: GH_BIN/GH_PATH, then PATH, then the usual install folders."""
+    for variable in ("GH_BIN", "GH_PATH"):
+        value = os.environ.get(variable)
+        if not value:
+            continue
+        path = Path(value).expanduser()
+        if path.is_dir():
+            path = path / ("gh.exe" if os.name == "nt" else "gh")
+        if path.is_file():
+            return str(path)
+    found = shutil.which("gh") or shutil.which("gh.exe")
+    if found:
+        return found
+    homes = [Path(os.environ[name]) for name in
+             ("LOCALAPPDATA", "PROGRAMFILES", "PROGRAMFILES(X86)")
+             if os.environ.get(name)]
+    homes.append(PORTABLE_GH_DIR)
+    for home in homes:
+        for folder in (Path("GitHubCLI") / "bin", Path("Programs") / "GitHub CLI",
+                       Path("GitHub CLI"), Path("bin"), Path(".")):
+            path = home / folder / ("gh.exe" if os.name == "nt" else "gh")
+            if path.is_file():
+                return str(path)
+    return None
+
+
+_GH = find_gh()
+
+GH_MISSING = (
+    "the `gh` CLI was not found; it is needed for `gh codespace ssh` and the "
+    "forwarded port.\n"
+    "install it: winget install --id GitHub.cli -e\n"
+    "or point at it: --gh \"C:\\path\\to\\gh.exe\" (the GH_BIN variable works "
+    "too)")
 
 
 # --------------------------------------------------------------------------- #
@@ -496,7 +534,8 @@ def gh_env(token: str) -> dict:
 def gh(token: str, args: list[str], timeout: float = 120.0,
        check: bool = False) -> tuple[int, str, str]:
     if not _GH:
-        raise RuntimeError("the `gh` CLI is not in PATH (needed for ssh and ports)")
+        raise RuntimeError("the `gh` CLI was not found (it is needed for ssh and "
+                           "ports; use --gh or set GH_BIN)")
     try:
         result = subprocess.run(
             [_GH] + args, capture_output=True, text=True, timeout=timeout,
@@ -1175,6 +1214,9 @@ def build_parser() -> argparse.ArgumentParser:
                         help="codespaces-tokens.json with one {profile: {token}} per account")
     parser.add_argument("--profile", default=None,
                         help="only this entry of --token-file (key or profile name)")
+    parser.add_argument("--gh", default=None, metavar="PATH",
+                        help="gh CLI to use (default: GH_BIN, then PATH, then the "
+                             "usual install folders)")
     parser.add_argument("--codespace", default=None,
                         help="codespace name to use instead of picking one by --repo")
     parser.add_argument("--repo", default=DEFAULT_REPO,
@@ -1248,7 +1290,7 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main(argv: list[str] | None = None) -> int:
-    global QUIET, QUOTA_STATE
+    global QUIET, QUOTA_STATE, _GH
     parser = build_parser()
     args = parser.parse_args(argv)
     QUIET = args.quiet
@@ -1275,8 +1317,13 @@ def main(argv: list[str] | None = None) -> int:
         parser.error("the retry values cannot be negative")
     if args.loops < 0:
         parser.error("--loops must be 0 (endless) or positive")
-    if not _GH:
-        raise SystemExit("the `gh` CLI is required (https://cli.github.com)")
+    if args.gh:
+        explicit = Path(args.gh).expanduser()
+        if explicit.is_dir():
+            explicit = explicit / ("gh.exe" if os.name == "nt" else "gh")
+        if not explicit.is_file():
+            parser.error(f"--gh: {args.gh!r} is not a file")
+        _GH = str(explicit)
 
     sync_internet_time()
     start_log()
@@ -1318,6 +1365,9 @@ def main(argv: list[str] | None = None) -> int:
                 log(f"{account.login}: could not stop {codespace['name']}: {error}")
                 failures += 1
         return 0 if failures == 0 else 1
+
+    if not _GH:
+        raise SystemExit(GH_MISSING)
 
     if args.exec_command:
         account = accounts[0]
