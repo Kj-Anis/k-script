@@ -73,7 +73,11 @@ What it does
    row for this template shows "Active", opens its "..." menu and clicks
    "Stop codespace". Each profile has its own one-hour deadline. The script
    keeps its window open until every codespace has been stopped; Ctrl+C
-   cancels the timer, and --no-stop skips it entirely.
+   cancels the timer, and --no-stop skips it entirely. With --refresh the
+   round does the opposite: a codespace GitHub already stopped is started
+   again and the deploy runs in it, while a codespace that is still running is
+   left alone, so the accounts keep working instead of waiting for the next
+   pass.
 9. Brave is not left open while the timer runs: as soon as the last profile of
    a pass has finished its GitHub/docker/webtop work, Brave is closed. The stop
    round starts it again for each profile (the codespace has to be stopped by
@@ -113,6 +117,7 @@ Usage
     python brave_codespaces_auto.py --loops 3 --loop-sleep 45-90   # longer pause
     python brave_codespaces_auto.py --stop-delay 30  # stop 30 min after entry
     python brave_codespaces_auto.py --no-stop        # leave the codespaces running
+    python brave_codespaces_auto.py --refresh        # restart the ones GitHub stopped
     python brave_codespaces_auto.py --stop-only      # stop them now, no deploy
     python brave_codespaces_auto.py --quota-scan-only  # quota CSV only, no deploy
     python brave_codespaces_auto.py --worker rig2    # another Kryptex worker name
@@ -1635,6 +1640,109 @@ def stop_profile_codespaces(args: argparse.Namespace, profile: bp.Profile,
     except (CdpError, TimeoutError, RuntimeError, OSError) as error:
         log(f"failed to stop the codespace: {error}")
         return False
+
+
+# Row statuses from __bcs.codespaceRows(). "Active" is the only state where the
+# codespace runs and is billed; the transitional ones mean it is still coming
+# up, so a refresh must leave those alone as well.
+RUNNING_STATES = ("active", "starting", "provisioning", "queued", "pending",
+                  "rebuilding")
+STOPPING_STATES = ("shutting down", "stopping")
+
+
+def codespace_state(page: CdpPage, repo: str,
+                    timeout: float = 20.0) -> tuple[str, dict | None]:
+    """(lower-case status, row) of this repo's codespace, waiting for the list.
+
+    The dashboard paints the rows after the rest of the page, so an empty
+    answer right after the load only means "not rendered yet"."""
+    deadline = time.time() + timeout
+    row = None
+    while True:
+        row = next((item for item in codespace_rows(page, repo)
+                    if item.get("status")), None)
+        if row is not None or time.time() >= deadline:
+            break
+        time.sleep(1.5)
+    if row is None:
+        return "", None
+    return (row.get("status") or "").strip().lower(), row
+
+
+def refresh_profile_codespace(args: argparse.Namespace, profile: bp.Profile,
+                              exe: Path, debug: bool = False) -> bool:
+    """Re-enter one profile and restart its codespace when GitHub stopped it.
+
+    The post-pass round used to stop every expired codespace, which is wasted
+    work once the idle timeout stops them anyway. With --refresh the round
+    keeps them alive instead: a codespace that is stopped (or still shutting
+    down) is started again and deployed, while one that is still running is
+    left alone."""
+    log(f"re-entering profile {profile.name!r} to check its codespace ...")
+    try:
+        ensure_brave(args.cdp_port, profile.directory, exe,
+                     allow_restart=not args.no_restart)
+
+        # A dashboard tab that stayed open across the run keeps showing the old
+        # status, so it is dropped and the page is opened from scratch.
+        wanted = args.url.rstrip("/")
+        for target in list_targets(args.cdp_port):
+            if (target.get("type") == "page"
+                    and target.get("url", "").split("#")[0].startswith(wanted)):
+                close_target(args.cdp_port, target["id"])
+        page, dashboard_target = open_dashboard(args.cdp_port, args.url, keep_tabs=True)
+        activate_target(args.cdp_port, dashboard_target["id"])
+        page.call("Page.bringToFront")
+        time.sleep(1.0)
+        if "Your codespaces" not in (page.eval(
+                "document.body ? document.body.innerText.slice(0, 4000) : ''") or ""):
+            log("the dashboard is not showing the codespaces list (logged out?).")
+            return False
+        if debug:
+            page.shot("07-refresh-before")
+
+        status, row = codespace_state(page, args.repo)
+        if status in STOPPING_STATES:
+            # GitHub stops a codespace asynchronously; it cannot be started
+            # before the shutdown has finished.
+            log(f"the codespace is {status}; waiting for it to stop ...")
+            deadline = time.time() + 180
+            while time.time() < deadline and status in STOPPING_STATES:
+                time.sleep(10)
+                page.call("Page.navigate", url=args.url)
+                time.sleep(3)
+                status, row = codespace_state(page, args.repo)
+
+        if status in RUNNING_STATES:
+            log(f"the codespace is still {status}; leaving it running.")
+            return True
+        if row is None:
+            log(f"no codespace for {args.repo!r}; the refresh creates one.")
+        else:
+            log(f"the codespace is {status or 'stopped'}; "
+                f"starting it and deploying again.")
+    except (CdpError, TimeoutError, RuntimeError, OSError) as error:
+        log(f"failed to check the codespace: {error}")
+        return False
+
+    code, entered_at = 1, None
+    attempt = 0
+    while True:
+        attempt += 1
+        code, entered_at = run_one_profile(args, profile, exe)
+        if code == 0 or attempt > args.retries or quota_blocked_until(profile):
+            break
+        log(f"profile {profile.name!r} failed to restart; retry "
+            f"{attempt}/{args.retries} in {args.retry_delay:g}s ...")
+        time.sleep(args.retry_delay)
+    if code != 0 and quota_blocked_until(profile):
+        log(f"profile {profile.name!r} is quota-blocked; not retrying until "
+            f"{quota_blocked_until(profile)}.")
+    if entered_at is not None:
+        due = entered_at + args.stop_delay * 60.0
+        log(f"codespace timer: stop at {time.strftime('%H:%M', time.localtime(due))}"
+            f" ({args.stop_delay:g} min from now)")
+    return code == 0
 
 
 def format_duration(seconds: float) -> str:
@@ -3167,6 +3275,10 @@ def main(argv: list[str] | None = None) -> int:
                         help="minutes after entering a codespace before it is stopped")
     parser.add_argument("--no-stop", action="store_true",
                         help="leave the codespaces running (skip the one-hour stop)")
+    parser.add_argument("--refresh", action="store_true",
+                        help="instead of stopping the expired codespaces, restart the "
+                             "ones GitHub already stopped and deploy again in them "
+                             "(running ones are left alone)")
     parser.add_argument("--stop-only", action="store_true",
                         help="skip the deploy pipeline and stop the selected codespaces now")
     parser.add_argument("--quota-scan-only", action="store_true",
@@ -3180,6 +3292,12 @@ def main(argv: list[str] | None = None) -> int:
         parser.error("--worker must be letters, digits, dot, dash or underscore")
     if args.stop_delay < 0:
         parser.error("--stop-delay cannot be negative")
+    if args.refresh and args.no_stop:
+        parser.error("--refresh and --no-stop contradict each other: one restarts "
+                     "the expired codespaces, the other ignores them")
+    if args.refresh and args.stop_only:
+        parser.error("--refresh needs the deploy pipeline; it cannot be combined "
+                     "with --stop-only")
     if args.retries < 0:
         parser.error("--retries cannot be negative")
     if args.retry_delay < 0:
@@ -3298,7 +3416,7 @@ def main(argv: list[str] | None = None) -> int:
             f"random pause between passes: {loop_sleep_min:g}-{loop_sleep_max:g} min.")
 
     results: list[tuple[bp.Profile, int]] = []
-    stop_failures = 0
+    round_failures = 0
     loop_index = 0
     while True:
         loop_index += 1
@@ -3385,6 +3503,37 @@ def main(argv: list[str] | None = None) -> int:
         # one-hour sessions per profile, not one two-hour session.
         if args.no_stop:
             log("--no-stop: the codespaces are left running.")
+        elif args.refresh:
+            # Instead of stopping, every profile whose hour is up is entered
+            # again. A codespace GitHub already stopped is started and deployed
+            # in; one that is still running is left alone, so the accounts keep
+            # working instead of waiting for the next pass.
+            pending = [
+                (entered[profile.directory] + args.stop_delay * 60.0, profile)
+                for profile in chosen if profile.directory in entered
+            ]
+            if failed_before_entry:
+                log(f"failed profile(s) {', '.join(repr(p.name) for p in failed_before_entry)} "
+                    f"never entered a codespace; the refresh checks them too.")
+                pending += [(_clock(), profile) for profile in failed_before_entry]
+            pending.sort(key=lambda item: item[0])
+            log(f"refreshing {len(pending)} codespace(s) that reached their timer; "
+                f"Ctrl+C to cancel.")
+            for due, profile in pending:
+                LOG_PREFIX = f"[refresh {profile.name!r}] "
+                if total > 1 or multi:
+                    sub = "profile-" + re.sub(
+                        r"[^A-Za-z0-9._-]+", "-", profile.name).strip("-")
+                    SHOT_SUBDIR = f"loop-{loop_index}/{sub}" if multi else sub
+                else:
+                    SHOT_SUBDIR = None
+                sleep_until(due, f"re-checking the codespace of profile {profile.name!r}")
+                ok_refresh = refresh_profile_codespace(args, profile, exe, debug=args.debug)
+                results.append((profile, 0 if ok_refresh else 1))
+                if not ok_refresh:
+                    round_failures += 1
+            LOG_PREFIX = ""
+            finish_brave(args)
         elif entered or failed_before_entry:
             # Each profile has its own one-hour deadline (the timer starts when
             # its codespace was entered). They are handled in deadline order.
@@ -3417,7 +3566,7 @@ def main(argv: list[str] | None = None) -> int:
                     SHOT_SUBDIR = None
                 sleep_until(due, f"stopping the codespace of profile {profile.name!r}")
                 if not stop_profile_codespaces(args, profile, exe, debug=args.debug):
-                    stop_failures += 1
+                    round_failures += 1
             LOG_PREFIX = ""
             # Nothing needs the browser once the stop round is over.
             finish_brave(args)
@@ -3429,7 +3578,7 @@ def main(argv: list[str] | None = None) -> int:
         if endless:
             # Endless mode runs for days; keep the per-pass results only.
             results.clear()
-            stop_failures = 0
+            round_failures = 0
         LOG_PREFIX = ""
         pause = random.uniform(loop_sleep_min * 60.0, loop_sleep_max * 60.0)
         if pause > 0:
@@ -3454,7 +3603,7 @@ def main(argv: list[str] | None = None) -> int:
                 state = "ok" if failed == 0 else f"FAILED {failed}/{len(codes)}"
             log(f"  {profile.name!r:<16} [{state}]")
 
-    ok = all(code == 0 for _, code in results) and stop_failures == 0
+    ok = all(code == 0 for _, code in results) and round_failures == 0
     return 0 if ok else 1
 
 

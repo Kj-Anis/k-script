@@ -37,6 +37,7 @@ python brave_codespaces_auto.py --loops 0       # endless passes (Ctrl+C stops)
 python brave_codespaces_auto.py --worker rig2   # another Kryptex worker name
 python brave_codespaces_auto.py --stop-delay 30 # stop 30 min after entry
 python brave_codespaces_auto.py --no-stop       # leave the codespaces running
+python brave_codespaces_auto.py --refresh       # restart the ones GitHub stopped
 python brave_codespaces_auto.py --stop-only     # stop them now, no deploy
 python brave_codespaces_auto.py --quota-scan-only  # quota CSV only, no deploy
 ```
@@ -44,6 +45,27 @@ python brave_codespaces_auto.py --quota-scan-only  # quota CSV only, no deploy
 The loop question also accepts `0` for endless mode. The deploy command uses the
 fixed Kryptex worker name `codespaces` (`--worker` changes it), so every
 codespace is grouped under one worker instead of a random hostname.
+
+## The round after a pass
+
+Every profile has its own one-hour timer that starts when its codespace is
+entered. After a pass the script re-enters the profiles whose hour is up:
+
+| mode | what the round does |
+| --- | --- |
+| default | stops the codespace of every expired profile (`Stop codespace` in the row menu) |
+| `--refresh` | the opposite: a codespace GitHub already stopped is **started again and deployed**, a codespace that is still running is left alone |
+| `--no-stop` | no round at all; the codespaces are left to GitHub's idle timeout |
+
+`--refresh` is meant for accounts whose idle timeout stops the codespace before
+the next pass reaches them: instead of a profile sitting dead until the loop
+comes around again, it is brought back as soon as its hour is up. A half-stopped
+row ("Shutting down") is waited out first, then started. `--refresh` and
+`--no-stop` cannot be combined.
+
+Keep in mind that a codespace is billed while it runs, so keeping all of them
+alive burns the monthly 120 core-hours faster; the refresh round never starts a
+profile that is already running.
 
 ## Codespaces quota per profile
 
