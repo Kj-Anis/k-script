@@ -61,13 +61,14 @@ What it does
    After the profile question the script asks "Loop count [Enter = 1, 0 =
    endless]" and repeats the whole program that many times (--loops N answers
    up front). Entering 0 repeats it forever, until Ctrl+C stops the program
-   after the current pass. A pass is not just the six deploy steps: it also
-   waits out each profile's hour and stops the codespaces, and only then does
-   the next pass start. Typing 2 therefore gives every profile two separate
-   one-hour sessions.
-   Between two passes the script waits a random 7-20 minutes (--loop-sleep
-   MIN-MAX changes the range, a single number fixes it, 0 removes it) so the
-   codespaces are not reopened the second they were stopped.
+   after the current pass. A pass is not just the six deploy steps: on the
+   last pass it also waits out each profile's hour and stops the codespaces.
+   Between two passes there is no pause and no stop round: a full pass takes
+   longer than the one-hour timer anyway (50 profiles x 4 minutes = 200
+   minutes), so the first profile is already past its hour when the loop
+   starts over from it, and open_existing_codespace() restarts whatever
+   GitHub stopped in the meantime.
+
 8. One hour after a profile's codespace was entered, the script switches back
    to that profile, opens a fresh https://github.com/codespaces and, if the
    row for this template shows "Active", opens its "..." menu and clicks
@@ -114,7 +115,6 @@ Usage
     python brave_codespaces_auto.py --profiles 1-4 --debug
     python brave_codespaces_auto.py --profiles 6 --loops 3   # three full passes
     python brave_codespaces_auto.py --loops 0               # endless passes
-    python brave_codespaces_auto.py --loops 3 --loop-sleep 45-90   # longer pause
     python brave_codespaces_auto.py --stop-delay 30  # stop 30 min after entry
     python brave_codespaces_auto.py --no-stop        # leave the codespaces running
     python brave_codespaces_auto.py --refresh        # restart the ones GitHub stopped
@@ -150,7 +150,6 @@ import email.utils
 import http.client
 import json
 import os
-import random
 import re
 import socket
 import struct
@@ -3018,26 +3017,6 @@ def ask_loop_count(default: int = 1) -> int:
         return count
 
 
-def parse_sleep_range(text: str) -> tuple[float, float]:
-    """Parse a pause between passes: "5-10" (minutes) or a single "7".
-
-    Returns (low, high) in minutes, low <= high. Raises ValueError on junk."""
-    spec = str(text).strip().lower().replace(" ", "")
-    if not spec:
-        raise ValueError("empty")
-    try:
-        if "-" in spec:
-            low, high = spec.split("-", 1)
-            lo, hi = float(low), float(high)
-        else:
-            lo = hi = float(spec)
-    except ValueError as error:
-        raise ValueError(f"not a number: {text!r}") from error
-    if lo < 0 or hi < 0:
-        raise ValueError("negative")
-    return (lo, hi) if lo <= hi else (hi, lo)
-
-
 # --------------------------------------------------------------------------- #
 # One full run per profile
 # --------------------------------------------------------------------------- #
@@ -3243,9 +3222,6 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--loops", type=int, default=None,
                         help="run the whole pipeline this many times in a row; "
                              "0 = endless (without it the script asks; Enter = 1)")
-    parser.add_argument("--loop-sleep", default="7-20", metavar="MIN-MAX",
-                        help="random pause in minutes between two passes "
-                             "(a single number means a fixed pause, 0 = none)")
     parser.add_argument("--url", default=DEFAULT_URL, help="dashboard URL")
     parser.add_argument("--repo", default=DEFAULT_REPO, help="repository of the codespace to open")
     parser.add_argument("--card", default=DEFAULT_CARD, help="template card to use when none exists")
@@ -3272,7 +3248,9 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--retry-delay", type=float, default=20.0,
                         help="seconds to wait before a retry starts")
     parser.add_argument("--stop-delay", type=float, default=60.0,
-                        help="minutes after entering a codespace before it is stopped")
+                        help="minutes after entering a codespace before it is stopped "
+                             "(the timer only matters on the last pass; the next pass "
+                             "re-enters every profile anyway)")
     parser.add_argument("--no-stop", action="store_true",
                         help="leave the codespaces running (skip the one-hour stop)")
     parser.add_argument("--refresh", action="store_true",
@@ -3302,11 +3280,6 @@ def main(argv: list[str] | None = None) -> int:
         parser.error("--retries cannot be negative")
     if args.retry_delay < 0:
         parser.error("--retry-delay cannot be negative")
-    try:
-        loop_sleep_min, loop_sleep_max = parse_sleep_range(args.loop_sleep)
-    except ValueError:
-        parser.error(f"--loop-sleep must be minutes like 5-10 "
-                     f"(got {args.loop_sleep!r})")
 
     # The device clock is not trusted: get the real time first, then name the
     # log file and evaluate the quota dates with it.
@@ -3408,12 +3381,11 @@ def main(argv: list[str] | None = None) -> int:
     multi = endless or loops > 1
     loop_label = "endless" if endless else str(loops)
     if endless:
-        log(f"running the whole pipeline endlessly (loop count 0); "
-            f"random pause between passes: {loop_sleep_min:g}-{loop_sleep_max:g} min; "
-            f"Ctrl+C stops it after the current pass.")
+        log("running the whole pipeline endlessly (loop count 0); "
+            "the next pass starts as soon as this one is done; "
+            "Ctrl+C stops it after the current pass.")
     elif loops > 1:
-        log(f"running the whole pipeline {loops} times; "
-            f"random pause between passes: {loop_sleep_min:g}-{loop_sleep_max:g} min.")
+        log(f"running the whole pipeline {loops} times, back to back.")
 
     results: list[tuple[bp.Profile, int]] = []
     round_failures = 0
@@ -3497,12 +3469,22 @@ def main(argv: list[str] | None = None) -> int:
         LOG_PREFIX = ""
         finish_brave(args)
 
-        # Each pass ends with its own stop round, so every profile gets its
-        # full hour in this pass before the next pass enters the codespace
-        # again. Typing 2 at the loop question therefore means two separate
-        # one-hour sessions per profile, not one two-hour session.
+        # Only the last pass ends with the stop/refresh round. While another
+        # pass follows, that pass re-enters every profile anyway (and restarts
+        # a codespace GitHub stopped), so a round here would just add another
+        # pass over all 50 profiles for nothing.
+        more_passes = endless or loop_index < loops
         if args.no_stop:
             log("--no-stop: the codespaces are left running.")
+        elif more_passes:
+            # The next pass walks over the same profiles and open_existing_
+            # codespace() starts any codespace GitHub stopped in the meantime.
+            # A round here would only stop them 60 minutes before the next
+            # pass starts them again, which costs an extra pass over every
+            # profile for nothing.
+            log(f"skipping the stop round: loop {loop_index + 1}/{loop_label} "
+                f"re-enters every profile and restarts the codespaces that "
+                f"GitHub stopped in the meantime.")
         elif args.refresh:
             # Instead of stopping, every profile whose hour is up is entered
             # again. A codespace GitHub already stopped is started and deployed
@@ -3580,12 +3562,10 @@ def main(argv: list[str] | None = None) -> int:
             results.clear()
             round_failures = 0
         LOG_PREFIX = ""
-        pause = random.uniform(loop_sleep_min * 60.0, loop_sleep_max * 60.0)
-        if pause > 0:
-            sleep_until(_clock() + pause,
-                        f"loop {loop_index + 1}/{loop_label}")
-        else:
-            log(f"starting loop {loop_index + 1}/{loop_label} ...")
+        # No pause between two passes: a pass over 50 profiles takes ~200
+        # minutes, so the first profile is already past its hour when the loop
+        # starts over from it. The next pass begins immediately.
+        log(f"starting loop {loop_index + 1}/{loop_label} ...")
 
     LOG_PREFIX = ""
     if total > 1 or multi:

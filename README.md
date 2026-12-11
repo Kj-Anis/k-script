@@ -8,10 +8,11 @@ It drives one Brave profile at a time over the DevTools protocol:
 3. write `docker-compose.yml` and start the webtop container,
 4. wait for the forwarded port and open the remote desktop,
 5. clone the repository inside the container and start the deploy,
-6. after the timer, stop the codespace again.
+6. after the timer (on the last pass), stop the codespace again.
 
 Several profiles can be run in one pass, with an optional loop over the whole
-program and a random pause between passes.
+program. Passes run back to back: one pass over 50 profiles takes about 200
+minutes, which is already longer than the one-hour timer of the first profile.
 
 Brave restores the tab of the previous run when a profile is entered again. A
 tab that survived the hard kill (`taskkill`) still shows up in the DevTools
@@ -48,8 +49,16 @@ codespace is grouped under one worker instead of a random hostname.
 
 ## The round after a pass
 
+The default flow for 50 profiles is: deploy profile 1, then 2, ... then 50, and
+start again at profile 1 as soon as number 50 is done. One pass takes about 200
+minutes (4 minutes per profile), which is already longer than the one-hour timer
+of the first profile, so there is **no pause between two passes**. Profile 1's
+codespace has usually been stopped by GitHub's idle timeout by then, and the
+second pass starts it again before deploying, so every pass gives every account
+a fresh session.
+
 Every profile has its own one-hour timer that starts when its codespace is
-entered. After a pass the script re-enters the profiles whose hour is up:
+entered. On the last pass the script re-enters the profiles whose hour is up:
 
 | mode | what the round does |
 | --- | --- |
@@ -57,11 +66,15 @@ entered. After a pass the script re-enters the profiles whose hour is up:
 | `--refresh` | the opposite: a codespace GitHub already stopped is **started again and deployed**, a codespace that is still running is left alone |
 | `--no-stop` | no round at all; the codespaces are left to GitHub's idle timeout |
 
-`--refresh` is meant for accounts whose idle timeout stops the codespace before
-the next pass reaches them: instead of a profile sitting dead until the loop
-comes around again, it is brought back as soon as its hour is up. A half-stopped
-row ("Shutting down") is waited out first, then started. `--refresh` and
-`--no-stop` cannot be combined.
+The round runs **only on the last pass**. While another pass follows it would
+just stop the codespaces that the next pass starts again moments later, so it is
+skipped with a log line instead.
+
+`--refresh` is meant for a single pass or for accounts whose idle timeout stops
+the codespace before the next pass reaches them: instead of a profile sitting
+dead until the loop comes around again, it is brought back as soon as its hour is
+up. A half-stopped row ("Shutting down") is waited out first, then started.
+`--refresh` and `--no-stop` cannot be combined.
 
 Keep in mind that a codespace is billed while it runs, so keeping all of them
 alive burns the monthly 120 core-hours faster; the refresh round never starts a
