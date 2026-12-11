@@ -7,6 +7,10 @@ codespaces-quota.csv
 codespaces-quota.json
 codespaces-quota.*.tmp
 
+# Per-profile GitHub tokens created by brave_pat_tokens.py (secrets!)
+codespaces-tokens.json
+codespaces-tokens.*.tmp
+
 # Python
 __pycache__/
 *.py[cod]

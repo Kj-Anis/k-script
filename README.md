@@ -122,5 +122,44 @@ used only when every server is unreachable (the run logs a warning then).
 
 `python brave_codespaces_auto.py --help` lists every option.
 
+## Tokens for `gh` / the REST API
+
+`brave_pat_tokens.py` creates the token each account needs when the Codespaces
+work is driven from the command line instead of the browser. It uses the Brave
+profile that is already signed in, so there is no password prompt and no device
+flow:
+
+```powershell
+python brave_pat_tokens.py --profile 3          # one profile
+python brave_pat_tokens.py --profiles 1-50      # every profile
+python brave_pat_tokens.py --test               # verify the saved tokens only
+python brave_pat_tokens.py --token ghp_xxx      # verify one token
+```
+
+For each profile it opens `https://github.com/settings/tokens/new?scopes=codespace`,
+fills the note, clicks **No expiration**, leaves only the `codespace` scope
+checked and clicks **Generate token**; the token is then read back from the page,
+checked against `GET /user` (account name) and `GET /user/codespaces` (the scope
+works), and written to `codespaces-tokens.json`.
+
+GitHub asks for sudo mode on that page when the session is a few hours old. The
+script clicks **Verify via email** and takes the six-digit code from
+`--sudo-code`, from a file it watches (`--sudo-code-file code.txt`, handy for a
+long run: drop the next code in whenever the log asks) or from the console
+prompt when it runs interactively.
+
+| flag | meaning |
+| --- | --- |
+| `--force` | create a new token even when the profile already has one |
+| `--retest` | verify the saved token of every profile that is skipped |
+| `--scopes codespace,repo` | exactly the scopes to leave checked |
+| `--note` | token note (default `codespaces-auto` + profile number) |
+| `--out` | another token file |
+| `--debug` | screenshot every step into `shots/pat/` |
+
+`codespaces-tokens.json` is in `.gitignore` and only the first 12 characters of
+a token are ever logged. Treat it like a password file: anyone holding it can
+start, stop and exec into that account's codespaces.
+
 Screenshots (`shots/`) and run logs (`logs/`) are written next to the scripts
 for debugging; both folders are ignored by git.
