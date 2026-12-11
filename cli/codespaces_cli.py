@@ -24,11 +24,12 @@ Pipeline per account
 6. clone `--clone` inside the container and start `--deploy` detached,
 7. after the last pass, recycle every codespace `--stop-delay` minutes after it
    was entered: one that GitHub's idle timeout already stopped is deployed
-   again, one that is still running has used its hour and is stopped and
-   started as a fresh session. The new session goes back into the queue, so
-   this runs until the monthly quota is used up (Ctrl+C, or `--max-cycles N`).
-   `--no-stop` skips the round, `--refresh` only restarts the stopped ones and
-   leaves the running ones alone.
+   again right away, one that is still running has used its hour, so it is
+   stopped and rests `--stop-break` minutes (default 10) before it is started as
+   a fresh session. The new session goes back into the queue, so this runs until
+   the monthly quota is used up (Ctrl+C, or `--max-cycles N`). `--no-stop` skips
+   the round, `--refresh` only restarts the stopped ones and leaves the running
+   ones alone.
 
 One account
 -----------
@@ -930,11 +931,12 @@ def recycle_round(args: argparse.Namespace,
     Each codespace is checked `--stop-delay` minutes after it was entered
     (default 60). GitHub's idle timeout normally stops a codespace about 30
     minutes after the setup, so most checks find it stopped: it is deployed
-    again. A codespace that is still running has used its hour, so it is
-    stopped first. Either way a fresh session is started, its new entry time is
-    put back in the queue and the round keeps going, so the accounts mine until
-    GitHub reports the monthly quota as used up (that account is then marked
-    blocked and dropped from the round).
+    again right away. A codespace that is still running has used its hour: it
+    is stopped, left alone for `--stop-break` minutes (default 10) and only then
+    started as a fresh session. Either way the new entry time is put back in the
+    queue and the round keeps going, so the accounts mine until GitHub reports
+    the monthly quota as used up (that account is then marked blocked and
+    dropped from the round).
 
     Ctrl+C ends the round; `--max-cycles N` caps the number of checks.
     `--refresh` keeps the first half only: stopped ones are deployed again,
@@ -946,8 +948,9 @@ def recycle_round(args: argparse.Namespace,
     pending = sorted(entered)
     log(f"recycling {len(pending)} codespace(s) every {args.stop_delay:g} min: "
         f"a session GitHub stopped early is deployed again, one that is still "
-        f"running has its hour and is restarted; the round runs until the quota "
-        f"is used up (Ctrl+C cancels"
+        f"running has its hour, is stopped, rests {args.stop_break:g} min and is "
+        f"then started as a fresh session; the round runs until the quota is used "
+        f"up (Ctrl+C cancels"
         + (f", --max-cycles {args.max_cycles}" if args.max_cycles else "") + ").")
     ok_all = True
     checks = redeployed = stopped = skipped = 0
@@ -974,14 +977,19 @@ def recycle_round(args: argparse.Namespace,
             skipped += 1
             continue
         if state in RUNNING_STATES or state in PENDING_STATES:
-            log(f"{name} is still {state} after {args.stop_delay:g} min; stopping it "
-                f"and starting a fresh session.")
+            log(f"{name} is still {state} after {args.stop_delay:g} min; stopping it.")
             try:
                 stop_codespace(account.token, name)
                 stopped += 1
             except (ApiError, RuntimeError) as error:
                 log(f"could not stop {name}: {error}")
                 ok_all = False
+            else:
+                if args.stop_break > 0:
+                    log(f"resting {args.stop_break:g} min before deploying "
+                        f"{name} again ...")
+                    time.sleep(args.stop_break * 60.0)
+                log(f"deploying {name} again ...")
         else:
             log(f"{name} is {state or 'stopped'}: the idle timeout closed it "
                 f"early; deploying again ...")
@@ -1208,6 +1216,9 @@ def build_parser() -> argparse.ArgumentParser:
                         help="minutes after entry before the round checks the "
                              "codespace: stopped early -> deploy again, still "
                              "running -> stop (only the last pass has a round)")
+    parser.add_argument("--stop-break", type=float, default=10.0,
+                        help="minutes a still-running codespace rests after it is "
+                             "stopped before the new session is started (default 10)")
     parser.add_argument("--no-stop", action="store_true",
                         help="leave the codespace running")
     parser.add_argument("--max-cycles", type=int, default=0,
@@ -1248,6 +1259,8 @@ def main(argv: list[str] | None = None) -> int:
         parser.error("--worker must be letters, digits, dot, dash or underscore")
     if args.stop_delay < 0:
         parser.error("--stop-delay cannot be negative")
+    if args.stop_break < 0:
+        parser.error("--stop-break cannot be negative")
     if args.max_cycles < 0:
         parser.error("--max-cycles cannot be negative (0 = endless)")
     if args.refresh and args.no_stop:

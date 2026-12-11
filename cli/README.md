@@ -93,6 +93,7 @@ python cli/codespaces_cli.py --loops 3                 # three passes back to ba
 python cli/codespaces_cli.py --loops 0                 # endless passes
 python cli/codespaces_cli.py --refresh                 # redeploy only the ones GitHub stopped
 python cli/codespaces_cli.py --max-cycles 3            # recycle for three checks, then exit
+python cli/codespaces_cli.py --stop-break 5            # rest 5 min after a stop, not 10
 python cli/codespaces_cli.py --quota-scan-only         # saved quota + state only
 python cli/codespaces_cli.py --no-stop --keepalive 20  # hold the idle timer off
 ```
@@ -112,6 +113,7 @@ python cli/codespaces_cli.py --no-stop --keepalive 20  # hold the idle timer off
 | `--clone URL` / `--deploy CMD` / `--worker NAME` | what runs inside `debian_gui` |
 | `--stop-after codespace\|terminal\|port\|deploy` | stop early (useful while tuning; `deploy` is the default) |
 | `--stop-delay MIN` / `--no-stop` | minutes after entry when the round checks the codespace (60), or leave it running |
+| `--stop-break MIN` | minutes a still-running codespace rests after the stop before it is started again (10) |
 | `--max-cycles N` | stop the recycling round after N checks (`0` = endless, until the quota is used up) |
 | `--refresh` | redeploy the codespaces GitHub stopped early, leave the running ones alone |
 | `--loops N` | passes in a row (`0` = endless) |
@@ -149,8 +151,8 @@ that account was entered:
 
 | state at the check | what happens |
 | --- | --- |
-| stopped (`Shutdown`/`Stopped`) — the idle timeout closed it early | started again and `--deploy` is run, so the account keeps working |
-| running (`Available`) or still coming up | stopped, then started again as a fresh session (no session runs past its hour) |
+| stopped (`Shutdown`/`Stopped`) — the idle timeout closed it early | started again right away and `--deploy` is run, so the account keeps working |
+| running (`Available`) or still coming up | stopped, left alone for `--stop-break` minutes (default 10), then started again as a fresh session (no session runs past its hour) |
 | `ShuttingDown` | waited out, then treated like stopped |
 | `Deleted`/`Failed`/`Archived` | dropped from the round |
 
