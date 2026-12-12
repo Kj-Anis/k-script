@@ -139,7 +139,8 @@ DEAD_STATES = {"deleted", "failed", "archived", "moved"}
 
 QUOTA_RE = re.compile(
     r"out of monthly|monthly free|free usage|budget|spending limit|"
-    r"codespaces usage|quota|included (codespaces )?(hours|storage)", re.I)
+    r"codespaces usage|quota|included (codespaces )?(hours|storage)|"
+    r"billing issue|usage of this codespace is currently disallowed", re.I)
 
 
 def _state_dir() -> Path:

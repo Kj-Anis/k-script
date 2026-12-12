@@ -277,6 +277,11 @@ files:
 - quota is detected both when a `Start` is rejected and when GitHub refuses to
   *create* the codespace, so an account whose codespace was deleted no longer
   gets a create attempt on every run;
+- GitHub's `HTTP 402 ... Usage of this codespace is currently disallowed:
+  There is a billing issue` reply counts as quota too: it is what the API
+  returns when the monthly free usage is gone (the web UI shows the quota as
+  used up), so the account is written as blocked instead of failing on every
+  run;
 - the account is then written as blocked until the 1st of the next month
   (`until`), so later passes, later loops and later runs try it again on that
   date, not before. When every selected account is blocked, the run exits
@@ -328,5 +333,5 @@ to the devcontainer config and use `--require-port`. For a local URL:
 | SSH never answers | no SSH key registered for the account, or the codespace is still starting; check `gh codespace ssh -c NAME` by hand |
 | port 404 / empty `gh codespace ports` | see the forwarded port caveat above |
 | `Conflict. The container name "/debian_gui" is already in use` | a container from an older run holds the fixed name; the deploy now runs `docker rm -f debian_gui` before `docker compose up -d`, so it clears by itself (if it still happens, stop the codespace once and deploy again) |
-| `HTTP 402 ... There is a billing issue` | GitHub refuses to start that codespace: the account's payment method or spending limit needs attention. This is not the monthly quota, so the account is not marked blocked and is tried again next run |
+| `HTTP 402 ... There is a billing issue` | the API reply when the monthly free usage is gone: it is treated as quota, so the account is marked blocked until the 1st and skipped (if the payment method is the real problem, fix it in GitHub billing and delete the account's entry from `codespaces-quota.json`) |
 | `no token in ...` | the token file is empty or `--profile` matches nothing |
