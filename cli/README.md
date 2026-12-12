@@ -113,7 +113,7 @@ waits a random `--parallel-gap` seconds after the previous one (`30-60` by
 default), so three accounts never hit GitHub in the same second:
 
 ```text
-[09:12:00] deploying 3 account(s), 3 at a time, starts 30-60s apart.
+[09:12:00] [0/3] deploying 3 account(s), 3 at a time, starts 30-60s apart.
 [09:12:00] [Michal6693] codespace ...
 [09:12:41] [anis42] codespace ...
 [09:13:14] [siyam] codespace ...
@@ -128,6 +128,31 @@ default), so three accounts never hit GitHub in the same second:
   only after its check has finished.
 - `--parallel 1` restores the old, strictly sequential behaviour (no gap).
 - `--refresh` uses the same limit and gap.
+
+## Progress in the terminal (`[3/5]`)
+
+Every pass starts with a `[0/N]` line (N = the accounts of this pass) and prints
+one line each time an account finishes, so the count goes `[1/5]`, `[2/5]`, ...
+as the deploys complete:
+
+```text
+[09:12:00] [0/5] deploying 5 account(s), 3 at a time, starts 30-60s apart.
+[09:13:02] [1/5] siyam: ok - https://siyam-...-6080.app.github.dev
+[09:13:10] [2/5] anis42: ok - https://anis42-...-6080.app.github.dev
+[09:13:24] [3/5] bob: FAILED - https://bob-...-6080.app.github.dev
+[09:14:02] [4/5] Michal6693: ok - https://Michal6693-...-6080.app.github.dev
+[09:14:05] [5/5] rafi: ok - https://rafi-...-6080.app.github.dev
+[09:14:05] [5/5] deploy finished: 4 ok, 1 failed.
+```
+
+- The counter follows the finish order, not the account order (three accounts run
+  at the same time), and each line names the account, so it is clear which one
+  deployed and which one failed.
+- An account GitHub reports as quota-blocked is not part of the total: it gets
+  its own `... is quota-blocked until ...; skipped.` line and N counts the
+  accounts that actually deploy.
+- The round after the pass has its own log line per check and the `round report`
+  table at the end (see below).
 
 ## Options
 

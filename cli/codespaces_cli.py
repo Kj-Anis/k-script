@@ -42,7 +42,9 @@ one after another. A codespace is only ever handled by one worker: the first
 pass deploys every account once, and in the round a codespace goes back into
 the queue only after its check has finished, so two checks of the same
 codespace can never overlap. Log lines are prefixed with `[account]` to keep
-three interleaved accounts readable.
+three interleaved accounts readable. Every pass starts with `[0/N]` (N = the
+accounts of that pass) and prints `[1/N]`, `[2/N]`, ... as the deploys finish,
+each line naming the account and whether it worked.
 
 One account
 -----------
@@ -1044,19 +1046,19 @@ def round_report(stats: dict[str, dict]) -> None:
             f"{_round_result(entry)}")
 
 
-def run_jobs(jobs: list, workers: int,
-             gap: tuple[float, float]) -> list[tuple[int, object]]:
-    """Run zero-argument jobs, at most `workers` at once, started `gap` apart.
+def iter_jobs(jobs: list, workers: int, gap: tuple[float, float]):
+    """Yield (index, result) as each job finishes, at most `workers` at once.
 
     The first job starts immediately; every following start waits a random time
     from `gap` after the previous one, so three accounts never start in the same
-    second. Results come back sorted by index; an exception of a job is returned
-    instead of raised. The worker threads are daemons, so Ctrl+C does not wait
-    for a deploy that is still running.
+    second. Results come out in completion order, so a caller can count them
+    (`[3/5]`) while the other accounts are still running. An exception of a job
+    is yielded instead of raised. The worker threads are daemons, so Ctrl+C does
+    not wait for a deploy that is still running.
     """
     total = len(jobs)
     if not total:
-        return []
+        return
     values: dict[int, object] = {}
 
     def call(index: int) -> None:
@@ -1065,12 +1067,11 @@ def run_jobs(jobs: list, workers: int,
         except Exception as error:          # noqa: BLE001 - given back to caller
             values[index] = error
 
-    outcomes: list[tuple[int, object]] = []
     if workers <= 1:
         for index in range(total):
             call(index)
-            outcomes.append((index, values.pop(index)))
-        return outcomes
+            yield index, values.pop(index)
+        return
 
     running: dict[int, threading.Thread] = {}
     next_index = 0
@@ -1078,7 +1079,7 @@ def run_jobs(jobs: list, workers: int,
     while next_index < total or running:
         for index in [i for i, thread in running.items() if not thread.is_alive()]:
             running.pop(index).join()
-            outcomes.append((index, values.pop(index)))
+            yield index, values.pop(index)
         if next_index < total and len(running) < workers:
             wait = next_start - time.time()
             if wait > 0:
@@ -1092,8 +1093,12 @@ def run_jobs(jobs: list, workers: int,
             continue
         if running:
             time.sleep(0.02)
-    outcomes.sort()
-    return outcomes
+
+
+def run_jobs(jobs: list, workers: int,
+             gap: tuple[float, float]) -> list[tuple[int, object]]:
+    """Same as iter_jobs, but wait for everything and return it by index."""
+    return sorted(iter_jobs(jobs, workers, gap))
 
 
 def _new_outcome(name: str) -> dict:
@@ -1787,30 +1792,45 @@ def main(argv: list[str] | None = None) -> int:
                 continue
             pass_accounts.append((account, label))
 
-        if args.parallel > 1 and len(pass_accounts) > 1:
-            log(f"deploying {len(pass_accounts)} account(s), {args.parallel} at a "
-                f"time, starts {args.parallel_gap[0]:g}-{args.parallel_gap[1]:g}s "
-                f"apart.")
+        total = len(pass_accounts)
+        done = 0
+        pass_ok = 0
+
+        def progress(outcome: "PipelineResult", label: str) -> None:
+            """Print one completion line: [1/5] label: ok - url."""
+            nonlocal done, pass_ok
+            done += 1
+            if outcome.ok:
+                pass_ok += 1
+            log(f"[{done}/{total}] {label}: {'ok' if outcome.ok else 'FAILED'}"
+                + (f" - {outcome.url}" if outcome.url else ""))
+
+        if total:
+            kind = (f"{args.parallel} at a time, starts "
+                    f"{args.parallel_gap[0]:g}-{args.parallel_gap[1]:g}s apart"
+                    if args.parallel > 1 and total > 1 else "one by one")
+            log(f"[0/{total}] deploying {total} account(s), {kind}.")
         jobs = [lambda account=account, label=label:
                 deploy_account(account, args, label)
                 for account, label in pass_accounts]
-        for index, outcome in run_jobs(jobs, args.parallel, args.parallel_gap):
+        for index, outcome in iter_jobs(jobs, args.parallel, args.parallel_gap):
             account, label = pass_accounts[index]
             if isinstance(outcome, Exception):
                 log(f"{label}: failed: {outcome}")
                 outcome = PipelineResult(False)
-            if outcome.ok:
-                if outcome.entered_at is not None:
-                    entered.append((outcome.entered_at, outcome.codespace, account))
-                    due = outcome.entered_at + args.stop_delay * 60.0
-                    log(f"{label}: codespace timer: check at "
-                        f"{time.strftime('%H:%M', time.localtime(due))} "
-                        f"({args.stop_delay:g} min from now)")
-            else:
+            if not outcome.ok:
                 loop_failures += 1
             results.append((label, 0 if outcome.ok else 1))
-            log(f"{label}: {'ok' if outcome.ok else 'FAILED'}"
-                + (f" - {outcome.url}" if outcome.url else ""))
+            progress(outcome, label)
+            if outcome.ok and outcome.entered_at is not None:
+                entered.append((outcome.entered_at, outcome.codespace, account))
+                due = outcome.entered_at + args.stop_delay * 60.0
+                log(f"{label}: codespace timer: check at "
+                    f"{time.strftime('%H:%M', time.localtime(due))} "
+                    f"({args.stop_delay:g} min from now)")
+        if total:
+            log(f"[{done}/{total}] deploy finished: {pass_ok} ok, "
+                f"{done - pass_ok} failed.")
 
         more_passes = endless or loop_index < args.loops
         if args.no_stop:
