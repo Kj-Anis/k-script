@@ -55,7 +55,8 @@ The token comes from one of:
 
 The default token file is `codespaces-tokens.json` in the current directory, then
 the repository root (where `gui/brave_pat_tokens.py` puts it), then next to this
-script. With several accounts in the file, each one is run in the same pass and
+script. With several accounts in the file, each one is run in the same pass
+(three at a time by default, see [Parallel accounts](#parallel-accounts)) and
 gets its own quota entry (the key is the token-file key; for a single `--token`
 the key is the GitHub login).
 
@@ -100,7 +101,33 @@ python cli/codespaces_cli.py --max-cycles 3            # recycle for three check
 python cli/codespaces_cli.py --stop-break 5            # rest 5 min after a stop, not 10
 python cli/codespaces_cli.py --quota-scan-only         # saved quota + state only
 python cli/codespaces_cli.py --no-stop --keepalive 20  # hold the idle timer off
+python cli/codespaces_cli.py --parallel 3 --parallel-gap 30-60  # three at a time
+python cli/codespaces_cli.py --parallel 1              # strictly one by one
 ```
+
+## Parallel accounts
+
+By default three accounts are handled at the same time (`--parallel 3`) and the
+starts are spaced out: the first one starts immediately, every following start
+waits a random `--parallel-gap` seconds after the previous one (`30-60` by
+default), so three accounts never hit GitHub in the same second:
+
+```text
+[09:12:00] deploying 3 account(s), 3 at a time, starts 30-60s apart.
+[09:12:00] [Michal6693] codespace ...
+[09:12:41] [anis42] codespace ...
+[09:13:14] [siyam] codespace ...
+```
+
+- Every log line of a parallel account is prefixed with `[login]`, so the three
+  interleaved accounts stay readable.
+- The quota state and the log file are written under one lock, so two workers
+  never corrupt `codespaces-quota.json` / `.csv`.
+- A codespace is never handled by two workers at once: the first pass deploys
+  every account once, and in the round a codespace is put back into the queue
+  only after its check has finished.
+- `--parallel 1` restores the old, strictly sequential behaviour (no gap).
+- `--refresh` uses the same limit and gap.
 
 ## Options
 
@@ -124,6 +151,8 @@ python cli/codespaces_cli.py --no-stop --keepalive 20  # hold the idle timer off
 | `--loops N` | passes in a row (`0` = endless) |
 | `--keepalive MIN` | touch the codespace every N minutes so the idle timer never fires (needs `--no-stop`) |
 | `--retries N` / `--retry-delay SEC` | retry a failed account (1 retry, 20 s) |
+| `--parallel N` | accounts handled at the same time (`3`; `1` = strictly one by one) |
+| `--parallel-gap MIN-MAX` | seconds between two parallel starts, picked at random from the range per start (`30-60`) |
 | `--list` / `--exec CMD` / `--stop-only` / `--quota-scan-only` | read-only or maintenance runs |
 | `--debug` / `--quiet` | remote command output / no console output |
 
@@ -151,8 +180,9 @@ next pass starts again, so it is skipped with a log line.
 
 GitHub's idle timeout normally stops a codespace about 30 minutes after the setup
 finishes, long before the hour, so the default round does not simply stop
-everything. It checks each account in timer order, `--stop-delay` minutes after
-that account was entered:
+everything. It checks each account `--stop-delay` minutes after that account was
+entered (up to `--parallel` checks at a time, started `--parallel-gap` seconds
+apart):
 
 | state at the check | what happens |
 | --- | --- |
@@ -164,7 +194,9 @@ that account was entered:
 Every session that is started again goes back into the queue with its own
 `--stop-delay` timer, so the round recycles the accounts until GitHub refuses a
 start because the monthly quota is used up (that account is marked blocked and
-dropped from the round). The round is **endless by default**: Ctrl+C ends it,
+dropped from the round). A codespace goes back into the queue only after its
+check has finished, so a parallel round never checks the same codespace twice at
+the same time. The round is **endless by default**: Ctrl+C ends it,
 `--max-cycles N` stops it after N checks, and `--no-stop` skips it entirely.
 
 ### The report at the end of a round
