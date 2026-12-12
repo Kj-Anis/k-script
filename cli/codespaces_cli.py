@@ -23,7 +23,9 @@ Pipeline per account
    webtop answers,
 6. clone `--clone` inside the container and start `--deploy` detached,
 7. after the last pass, recycle every codespace `--stop-delay` minutes after it
-   was entered: one that GitHub's idle timeout already stopped is deployed
+   became available (the check time is written down; the round waits for it
+   instead of checking at the end of the deploy pass): one that GitHub's idle
+   timeout already stopped is deployed
    again right away, one that is still running has used its hour, so it is
    stopped and rests `--stop-break` minutes (default 10) before it is started as
    a fresh session. The new session goes back into the queue, so this runs until
@@ -1324,18 +1326,19 @@ def _counters(outcome: dict, totals: dict) -> None:
 
 
 def recycle_round(args: argparse.Namespace,
-                  entered: list[tuple[float, str, "Account"]]) -> bool:
+                  scheduled: list[tuple[float, str, "Account"]]) -> bool:
     """Recycle every codespace until GitHub refuses to start it (quota).
 
-    Each codespace is checked `--stop-delay` minutes after it was entered
-    (default 60). GitHub's idle timeout normally stops a codespace about 30
-    minutes after the setup, so most checks find it stopped: it is deployed
-    again right away. A codespace that is still running has used its hour: it
-    is stopped, left alone for `--stop-break` minutes (default 10) and only then
-    started as a fresh session. Either way the new entry time is put back in the
-    queue and the round keeps going, so the accounts mine until GitHub reports
-    the monthly quota as used up (that account is then marked blocked and
-    dropped from the round).
+    `scheduled` holds the check time of each codespace (entry time plus
+    `--stop-delay` minutes), so the first check of a codespace really waits its
+    hour; a codespace re-entered after a check is queued the same way. GitHub's
+    idle timeout normally stops a codespace about 30 minutes after the setup, so
+    most checks find it stopped: it is deployed again right away. A codespace
+    that is still running has used its hour: it is stopped, left alone for
+    `--stop-break` minutes (default 10) and only then started as a fresh session.
+    Either way the new check time is put back in the queue and the round keeps
+    going, so the accounts mine until GitHub reports the monthly quota as used
+    up (that account is then marked blocked and dropped from the round).
 
     Checks run `--parallel` at a time (default 3), one per account, and their
     starts are `--parallel-gap` seconds apart (default 30-60), so the traffic
@@ -1350,12 +1353,12 @@ def recycle_round(args: argparse.Namespace,
     `--refresh` keeps the first half only: stopped ones are deployed again,
     running ones are left alone and the round ends after one pass.
     """
-    if not entered:
+    if not scheduled:
         log("no codespace was entered; nothing to check.")
         return True
     workers = max(1, int(getattr(args, "parallel", 1) or 1))
     gap = getattr(args, "parallel_gap", (30.0, 60.0))
-    pending = sorted(entered)
+    pending = sorted(scheduled, key=lambda item: item[0])
     log(f"recycling {len(pending)} codespace(s) every {args.stop_delay:g} min: "
         f"a session GitHub stopped early is deployed again, one that is still "
         f"running has its hour, is stopped, rests {args.stop_break:g} min and is "
@@ -1365,10 +1368,16 @@ def recycle_round(args: argparse.Namespace,
     if workers > 1:
         log(f"checking up to {workers} account(s) at a time, "
             f"starts {gap[0]:g}-{gap[1]:g}s apart.")
+    if pending and pending[0][0] > time.time() + 60:
+        wait = (pending[0][0] - time.time()) / 60.0
+        log(f"first check at "
+            f"{time.strftime('%H:%M', time.localtime(pending[0][0]))} "
+            f"(in {wait:.0f} min); the others follow when their hour is up.")
     ok_all = True
     totals = {"redeployed": 0, "stopped": 0, "skipped": 0}
     checks = 0
     stats: dict[str, dict] = {}
+    in_flight: dict[str, str] = {}       # checks started but not finished yet
     try:
         if workers <= 1:
             while pending:
@@ -1388,7 +1397,7 @@ def recycle_round(args: argparse.Namespace,
                 _merge_outcome(stats, account, outcome)
                 if outcome["next"] is not None:
                     pending.append((outcome["next"], outcome["codespace"], account))
-                    pending.sort()
+                    pending.sort(key=lambda item: item[0])
         else:
             queue = pending
             running: dict[int, tuple] = {}
@@ -1404,6 +1413,7 @@ def recycle_round(args: argparse.Namespace,
                     target=_run_check, args=(task_id, args, name, account, values),
                     daemon=True)
                 running[task_id] = (thread, name, account)
+                in_flight[name] = account.login or account.key
                 thread.start()
                 last_start = time.time()
                 next_gap = random.uniform(*gap)
@@ -1413,6 +1423,7 @@ def recycle_round(args: argparse.Namespace,
                             if not thread.is_alive()]:
                     thread, name, account = running.pop(key)
                     thread.join()
+                    in_flight.pop(name, None)
                     outcome = values.pop(key)
                     ok_all = ok_all and outcome["ok"]
                     _counters(outcome, totals)
@@ -1420,7 +1431,7 @@ def recycle_round(args: argparse.Namespace,
                     if outcome["next"] is not None:
                         queue.append((outcome["next"], outcome["codespace"],
                                       account))
-                        queue.sort()
+                        queue.sort(key=lambda item: item[0])
                 if not queue and not running:
                     break
                 if args.max_cycles and checks >= args.max_cycles and not running:
@@ -1454,6 +1465,10 @@ def recycle_round(args: argparse.Namespace,
     finally:
         log(f"round: {checks} check(s), {totals['redeployed']} deployed again, "
             f"{totals['stopped']} stopped, {totals['skipped']} skipped.")
+        if in_flight:
+            log(f"{len(in_flight)} check(s) were still running when the round "
+                f"ended ({', '.join(sorted(in_flight))}); their stop/deploy is "
+                f"not in the report.")
         round_report(stats)
     return ok_all
 
@@ -1470,14 +1485,14 @@ def _run_check(key: int, args: argparse.Namespace, name: str, account: "Account"
 
 
 def refresh_round(args: argparse.Namespace,
-                  entered: list[tuple[float, str, "Account"]]) -> bool:
+                  scheduled: list[tuple[float, str, "Account"]]) -> bool:
     """Deploy the codespaces GitHub stopped early, leave the running ones."""
-    if not entered:
+    if not scheduled:
         log("no codespace was entered; nothing to refresh.")
         return True
     workers = max(1, int(getattr(args, "parallel", 1) or 1))
     gap = getattr(args, "parallel_gap", (30.0, 60.0))
-    targets = sorted(entered)
+    targets = sorted(scheduled, key=lambda item: item[0])
     jobs = [lambda name=name, account=account: refresh_account(args, name, account)
             for _due, name, account in targets]
     log(f"refreshing {len(targets)} codespace(s)"
@@ -1527,7 +1542,7 @@ def deploy_account(account: "Account", args: argparse.Namespace,
 
 
 def keepalive_loop(args: argparse.Namespace,
-                   entered: list[tuple[float, str, "Account"]]) -> None:
+                   scheduled: list[tuple[float, str, "Account"]]) -> None:
     """Touch each codespace every N minutes so GitHub does not idle it out.
 
     Background work (the miner) does not reset GitHub's idle timer, but SSH
@@ -1535,7 +1550,7 @@ def keepalive_loop(args: argparse.Namespace,
     there and restarts the deploy when they are not.
     """
     interval = args.keepalive * 60.0
-    targets = [(account, name) for _due, name, account in entered]
+    targets = [(account, name) for _due, name, account in scheduled]
     log(f"keepalive: touching {len(targets)} codespace(s) every "
         f"{args.keepalive:g} min; Ctrl+C to stop.")
     while True:
@@ -1696,8 +1711,8 @@ def build_parser() -> argparse.ArgumentParser:
                         help="seconds between two parallel starts, so a batch "
                              "does not hit GitHub in the same second")
     parser.add_argument("--stop-delay", type=float, default=60.0,
-                        help="minutes after entry before the round checks the "
-                             "codespace: stopped early -> deploy again, still "
+                        help="minutes after the codespace started before the round "
+                             "checks it: stopped early -> deploy again, still "
                              "running -> stop (only the last pass has a round)")
     parser.add_argument("--stop-break", type=float, default=10.0,
                         help="minutes a still-running codespace rests after it is "
@@ -1855,7 +1870,7 @@ def main(argv: list[str] | None = None) -> int:
         loop_index += 1
         if multi:
             log(f"=== loop {loop_index}/{loop_label} ===")
-        entered: list[tuple[float, str, Account]] = []
+        scheduled: list[tuple[float, str, Account]] = []
         loop_failures = 0
 
         pass_accounts = []
@@ -1900,11 +1915,12 @@ def main(argv: list[str] | None = None) -> int:
                     + (f" - {outcome.url}" if outcome.url else ""))
             results.append((label, 0 if outcome.ok or until else 1))
             if outcome.ok and outcome.entered_at is not None:
-                entered.append((outcome.entered_at, outcome.codespace, account))
                 due = outcome.entered_at + args.stop_delay * 60.0
+                scheduled.append((due, outcome.codespace, account))
+                minutes = max(0.0, (due - time.time()) / 60.0)
                 log(f"{label}: codespace timer: check at "
                     f"{time.strftime('%H:%M', time.localtime(due))} "
-                    f"({args.stop_delay:g} min from now)")
+                    f"(in {minutes:.0f} min)")
         if total:
             log(f"[{done}/{total}] deploy finished: {pass_ok} ok, "
                 f"{done - pass_ok - pass_quota} failed"
@@ -1917,10 +1933,10 @@ def main(argv: list[str] | None = None) -> int:
             log(f"skipping the round: loop {loop_index + 1}/{loop_label} "
                 f"restarts what GitHub stopped in the meantime.")
         elif args.refresh:
-            if not refresh_round(args, entered):
+            if not refresh_round(args, scheduled):
                 round_failures += 1
-        elif entered:
-            if not recycle_round(args, entered):
+        elif scheduled:
+            if not recycle_round(args, scheduled):
                 round_failures += 1
         else:
             log("no codespace was entered; nothing to check.")
@@ -1935,8 +1951,8 @@ def main(argv: list[str] | None = None) -> int:
     failed_total = sum(1 for _, code in results if code != 0)
     log(f"summary: {len(results) - failed_total} ok, {failed_total} failed"
         + (f", {round_failures} round failure(s)" if round_failures else ""))
-    if args.keepalive and entered:
-        keepalive_loop(args, entered)
+    if args.keepalive and scheduled:
+        keepalive_loop(args, scheduled)
     return 0 if failed_total == 0 and round_failures == 0 else 1
 
 

@@ -204,11 +204,22 @@ next pass starts again, so it is skipped with a log line.
 
 ## The recycling check round (default)
 
-GitHub's idle timeout normally stops a codespace about 30 minutes after the setup
-finishes, long before the hour, so the default round does not simply stop
-everything. It checks each account `--stop-delay` minutes after that account was
-entered (up to `--parallel` checks at a time, started `--parallel-gap` seconds
-apart):
+The timer of an account starts when its codespace becomes `Available` — the
+moment its session (and therefore its running hour) starts — and is written down
+as *entry time*. A check is due `--stop-delay` minutes later (60 by default), so
+it happens one full session hour after the start, not one hour after the whole
+deploy pass ended. The round waits for that moment; at the end of the deploy it
+only prints when the first check is, and the round itself says so too:
+
+```text
+Michal6693: codespace timer: check at 13:57 (in 57 min)
+first check at 13:57 (in 57 min); the others follow when their hour is up.
+```
+
+Checks run up to `--parallel` at a time (default 3), started `--parallel-gap`
+seconds apart. GitHub's idle timeout normally stops a codespace about 30 minutes
+after the setup finishes, long before the hour, so the round does not simply
+stop everything; what it does depends on the state it finds:
 
 | state at the check | what happens |
 | --- | --- |
