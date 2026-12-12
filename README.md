@@ -71,8 +71,13 @@ the examples) and are ignored by git:
 | `logs/cli-*.log` | CLI | mirrored console output of a CLI run |
 | `shots/` | GUI | step screenshots (`--debug`), `99-failed.png` per failed profile |
 
-Delete `codespaces-quota.*` to force a fresh quota check. `codespaces-tokens.json`
-is a password file: only its first 12 characters are ever logged.
+Both scripts check `codespaces-quota.json` before they touch an account: an
+account GitHub refused (quota used up) is skipped without a single API call and
+tried again on the 1st of the next month. The CLI looks for the file in the
+current directory and then in the repository root, so starting it from `cli/`
+still sees a block written from the root. Delete `codespaces-quota.*` to force a
+fresh quota check. `codespaces-tokens.json` is a password file: only its first
+12 characters are ever logged.
 
 ## Requirements
 

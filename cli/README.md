@@ -149,8 +149,9 @@ as the deploys complete:
   at the same time), and each line names the account, so it is clear which one
   deployed and which one failed.
 - An account GitHub reports as quota-blocked is not part of the total: it gets
-  its own `... is quota-blocked until ...; skipped.` line and N counts the
-  accounts that actually deploy.
+  its own `... no quota left; skipped until ...` line and N counts the accounts
+  that actually deploy. A deploy that discovers the quota is gone shows up in
+  the counter as `no quota left; skipped until <date>` instead of `FAILED`.
 - The round after the pass has its own log line per check and the `round report`
   table at the end (see below).
 
@@ -255,19 +256,39 @@ instead of recycling. `--refresh` cannot be combined with `--no-stop` or
 ## Quota, logs and state
 
 Quota skipping, the internet clock and the `codespaces-quota.csv` / `.json`
-files behave like the browser version, and both folders share the same files
-when started from the repository root:
+files behave like the browser version, and `gui/` and `cli/` share the same
+files:
 
-- a `Start` rejected for quota is written as blocked until the 1st of the next
-  month and skipped in later passes and runs;
-- the endless check round deliberately burns the monthly quota: every account is
-  redeployed until its `Start` is rejected, then it is marked blocked and
-  dropped from the round; `--max-cycles` bounds the run;
+- before an account is touched its entry in `codespaces-quota.json` is checked:
+  a blocked account is skipped right away, without a single GitHub call, and
+  the log says when it will be tried again (`no quota left; skipped until
+  2027-01-01`);
+- quota is detected both when a `Start` is rejected and when GitHub refuses to
+  *create* the codespace, so an account whose codespace was deleted no longer
+  gets a create attempt on every run;
+- the account is then written as blocked until the 1st of the next month
+  (`until`), so later passes, later loops and later runs try it again on that
+  date, not before. When every selected account is blocked, the run exits
+  immediately with `every account is out of quota; nothing to run before
+  <date>.`;
+- the JSON entry carries both `"quota": "blocked"` (this script) and
+  `"blocked": true` / `"checked"` (what `gui/brave_codespaces_auto.py` reads),
+  so a block written by either script stops the account in both;
+- the state folder is the current directory, or the repository root when the
+  file lives there, so running from `cli/` or from the root sees the same
+  block; if only the CSV exists it is read instead;
+- the endless check round deliberately burns the monthly quota: every account
+  is redeployed until GitHub refuses, then it is marked blocked and dropped
+  from the round; `--max-cycles` bounds the run;
 - `--quota-scan-only` only reads the saved state;
 - logs go to `logs/cli-<date>-<time>.log`;
 - `--keepalive` runs after the summary and keeps touching the codespaces
   (SSH, container, miner) so GitHub's idle timeout never fires; it needs
   `--no-stop` and runs until Ctrl+C.
+
+If an account starts working again before the 1st (for example after adding
+paid usage), delete its entry from `codespaces-quota.json` (or set
+`"until": ""`); the next run picks it up again.
 
 ## Forwarded port caveat
 

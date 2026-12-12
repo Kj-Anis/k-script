@@ -32,6 +32,16 @@ Pipeline per account
    failures, stops and result. `--no-stop` skips the round, `--refresh` only
    restarts the stopped ones and leaves the running ones alone.
 
+Quota
+-----
+Before an account is touched, `codespaces-quota.json` is checked. An account
+GitHub already refused (quota used up) is skipped without a GitHub call until
+the 1st of the next month; a refusal while starting *or creating* a codespace
+is written there, in the format both this script and `gui/` understand. When
+every selected account is blocked the run exits right away. The JSON (and the
+CSV next to it) is looked up in the current directory, then in the repository
+root, so `cli/` and `gui/` share the same block.
+
 Parallel accounts
 -----------------
 Accounts do not wait for each other: `--parallel 3` (the default) keeps three
@@ -127,11 +137,30 @@ DEAD_STATES = {"deleted", "failed", "archived", "moved"}
 
 QUOTA_RE = re.compile(
     r"out of monthly|monthly free|free usage|budget|spending limit|"
-    r"codespaces usage|quota", re.I)
+    r"codespaces usage|quota|included (codespaces )?(hours|storage)", re.I)
 
+
+def _state_dir() -> Path:
+    """The folder with codespaces-quota.json/.csv (cwd, then the repo root).
+
+    The gui/ script writes these files into the folder it is started from; this
+    keeps a run from `cli/` from ignoring a block that was recorded from the
+    repository root (the same fallback the token file uses)."""
+    cwd = Path.cwd()
+    root = Path(__file__).resolve().parent.parent
+    for folder in (cwd, root):
+        if ((folder / "codespaces-quota.json").exists()
+                or (folder / "codespaces-quota.csv").exists()):
+            return folder
+    if (root / "codespaces-tokens.json").exists():
+        return root
+    return cwd
+
+
+STATE_DIR = _state_dir()
 LOGS_DIR = Path.cwd() / "logs"
-QUOTA_CSV = Path.cwd() / "codespaces-quota.csv"
-QUOTA_STATE_FILE = Path.cwd() / "codespaces-quota.json"
+QUOTA_CSV = STATE_DIR / "codespaces-quota.csv"
+QUOTA_STATE_FILE = STATE_DIR / "codespaces-quota.json"
 
 # Portable gh on this workstation (G:\win-apps\Github-Cli\bin\gh.exe).
 PORTABLE_GH_DIR = Path(r"G:\win-apps\Github-Cli")
@@ -296,6 +325,7 @@ def load_quota_state() -> dict[str, dict]:
                 state[key] = {
                     "github_account": (row.get("github_account") or "").strip(),
                     "quota": quota,
+                    "blocked": quota == "blocked",
                     "until": until if quota == "blocked" else "",
                     "note": (row.get("note") or "").strip(),
                     "checked_at": (row.get("checked_at") or "").strip(),
@@ -328,7 +358,7 @@ def write_quota_csv(quiet: bool = False) -> None:
             "brave_profile": "",
             "github_account": entry.get("github_account") or "",
             "codespace_quota": quota,
-            "checked_at": entry.get("checked_at") or "",
+            "checked_at": entry.get("checked") or entry.get("checked_at") or "",
             "skip_until": entry.get("until") if blocked else "",
             "note": entry.get("note") or "",
         })
@@ -347,41 +377,75 @@ def write_quota_csv(quiet: bool = False) -> None:
         log(f"could not write {QUOTA_CSV.name}: {error}")
 
 
+def _entry_blocked(entry: dict) -> bool:
+    """gui/ writes `blocked: true`, this script writes `quota: blocked`."""
+    return bool(entry.get("blocked")) or (
+        str(entry.get("quota") or "").lower() == "blocked")
+
+
 def quota_blocked_until(key: str) -> str:
+    """The reset date while this account is out of quota, or '' when it may run.
+
+    The date is the 1st of the next month, so the account is retried then and
+    not on every run in between."""
     entry = QUOTA_STATE.get(key) or {}
-    if (entry.get("quota") or "").lower() != "blocked":
+    if not _entry_blocked(entry):
         return ""
-    until = entry.get("until") or ""
+    until = str(entry.get("until") or "")
     if until and until <= now().date().isoformat():
         entry["quota"] = "unknown"       # monthly reset passed; re-check on entry
+        entry["blocked"] = False
         entry["until"] = ""
         return ""
-    return until
+    return until or "the next monthly reset"
+
+
+def account_blocked(account: "Account") -> str:
+    """The reset date while this account may not run, or ''.
+
+    Checks the token-file key first, then the GitHub login, so a block written
+    by `--token` (key = login) still stops the same account in a token-file run
+    and the other way round."""
+    for key in (account.key, account.login):
+        if key:
+            until = quota_blocked_until(key)
+            if until:
+                return until
+    return ""
 
 
 def mark_quota_blocked(key: str, reason: str, account: str = "") -> None:
     with IO_LOCK:
         entry = QUOTA_STATE.setdefault(key, {})
+        stamp = internet_stamp()
         entry.update({
             "github_account": account or entry.get("github_account") or "",
             "quota": "blocked",
-            "until": next_quota_reset(),
-            "checked_at": internet_stamp(),
+            "blocked": True,             # gui/ reads this flag
+            "since": entry.get("since") or stamp,
+            "until": next_quota_reset(), # the 1st of the next month
+            "checked": stamp,            # gui/ reads this stamp
+            "checked_at": stamp,
             "note": reason[:300],
         })
         save_quota_state()
         write_quota_csv(quiet=True)
-        log(f"quota-blocked until {entry['until']}: {key!r} ({reason[:160]})")
+        log(f"quota used up for {key!r} ({account or 'unknown account'}); "
+            f"not tried again before {entry['until']} ({reason[:160]})")
 
 
 def mark_quota_ok(key: str, account: str = "") -> None:
     with IO_LOCK:
         entry = QUOTA_STATE.setdefault(key, {})
+        stamp = internet_stamp()
         entry.update({
             "github_account": account or entry.get("github_account") or "",
             "quota": "ok",
+            "blocked": False,            # gui/ reads this flag
+            "since": "",
             "until": "",
-            "checked_at": internet_stamp(),
+            "checked": stamp,
+            "checked_at": stamp,
             "note": "",
         })
         save_quota_state()
@@ -917,8 +981,14 @@ def run_pipeline(account: Account, args: argparse.Namespace,
     if codespace is None:
         if not args.create:
             raise RuntimeError(f"no codespace for {args.repo!r} and --no-create is set")
-        codespace = create_codespace(token, args.repo, args.machine,
-                                     args.idle_timeout or None, None)
+        try:
+            codespace = create_codespace(token, args.repo, args.machine,
+                                         args.idle_timeout or None, None)
+        except ApiError as error:
+            # GitHub refuses the creation too when the monthly quota is gone.
+            if QUOTA_RE.search(error.message):
+                raise QuotaBlocked(error.message) from None
+            raise
     name = codespace["name"]
     log(f"codespace: {name} ({repo_of(codespace) or 'unknown repo'})")
 
@@ -1539,6 +1609,7 @@ def quota_scan(accounts: list[Account]) -> None:
         entry = QUOTA_STATE.setdefault(account.key, {})
         entry["github_account"] = account.login
         entry["checked_at"] = internet_stamp()
+        entry["checked"] = entry["checked_at"]
         if quota_blocked_until(account.key):
             continue
         entry.setdefault("quota", "unknown")
@@ -1757,13 +1828,16 @@ def main(argv: list[str] | None = None) -> int:
         return code
 
     # Quota: skip accounts that GitHub already refused until next month.
-    blocked = [a for a in accounts if quota_blocked_until(a.key)]
-    for account in blocked:
-        log(f"{account.key!r} ({account.login}) is quota-blocked until "
-            f"{quota_blocked_until(account.key)}; skipped.")
-    accounts = [a for a in accounts if a not in blocked]
+    # Quota: an account that GitHub refused is not touched again until the 1st.
+    blocked = [(a, account_blocked(a)) for a in accounts]
+    blocked = [(a, until) for a, until in blocked if until]
+    for account, until in blocked:
+        log(f"{account.login or account.key}: no quota left; skipped until "
+            f"{until} (next monthly reset).")
+    accounts = [a for a in accounts if not account_blocked(a)]
     if not accounts:
-        log("every account is quota-blocked; nothing to run until the 1st of next month.")
+        log(f"every account is out of quota; nothing to run before "
+            f"{blocked[0][1] if blocked else next_quota_reset()}.")
         return 0
 
     endless = args.loops == 0
@@ -1787,23 +1861,15 @@ def main(argv: list[str] | None = None) -> int:
         pass_accounts = []
         for account in accounts:
             label = account.login or account.key
-            if blocked := quota_blocked_until(account.key):
-                log(f"{label}: quota-blocked until {blocked}; skipped.")
+            if until := account_blocked(account):
+                log(f"{label}: no quota left; skipped until {until}.")
                 continue
             pass_accounts.append((account, label))
 
         total = len(pass_accounts)
         done = 0
         pass_ok = 0
-
-        def progress(outcome: "PipelineResult", label: str) -> None:
-            """Print one completion line: [1/5] label: ok - url."""
-            nonlocal done, pass_ok
-            done += 1
-            if outcome.ok:
-                pass_ok += 1
-            log(f"[{done}/{total}] {label}: {'ok' if outcome.ok else 'FAILED'}"
-                + (f" - {outcome.url}" if outcome.url else ""))
+        pass_quota = 0
 
         if total:
             kind = (f"{args.parallel} at a time, starts "
@@ -1818,10 +1884,21 @@ def main(argv: list[str] | None = None) -> int:
             if isinstance(outcome, Exception):
                 log(f"{label}: failed: {outcome}")
                 outcome = PipelineResult(False)
-            if not outcome.ok:
+            done += 1
+            until = "" if outcome.ok else account_blocked(account)
+            if outcome.ok:
+                pass_ok += 1
+                log(f"[{done}/{total}] {label}: ok"
+                    + (f" - {outcome.url}" if outcome.url else ""))
+            elif until:
+                pass_quota += 1
+                log(f"[{done}/{total}] {label}: no quota left; skipped until "
+                    f"{until}.")
+            else:
                 loop_failures += 1
-            results.append((label, 0 if outcome.ok else 1))
-            progress(outcome, label)
+                log(f"[{done}/{total}] {label}: FAILED"
+                    + (f" - {outcome.url}" if outcome.url else ""))
+            results.append((label, 0 if outcome.ok or until else 1))
             if outcome.ok and outcome.entered_at is not None:
                 entered.append((outcome.entered_at, outcome.codespace, account))
                 due = outcome.entered_at + args.stop_delay * 60.0
@@ -1830,7 +1907,8 @@ def main(argv: list[str] | None = None) -> int:
                     f"({args.stop_delay:g} min from now)")
         if total:
             log(f"[{done}/{total}] deploy finished: {pass_ok} ok, "
-                f"{done - pass_ok} failed.")
+                f"{done - pass_ok - pass_quota} failed"
+                + (f", {pass_quota} out of quota" if pass_quota else "") + ".")
 
         more_passes = endless or loop_index < args.loops
         if args.no_stop:
