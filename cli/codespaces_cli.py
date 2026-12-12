@@ -27,9 +27,10 @@ Pipeline per account
    again right away, one that is still running has used its hour, so it is
    stopped and rests `--stop-break` minutes (default 10) before it is started as
    a fresh session. The new session goes back into the queue, so this runs until
-   the monthly quota is used up (Ctrl+C, or `--max-cycles N`). `--no-stop` skips
-   the round, `--refresh` only restarts the stopped ones and leaves the running
-   ones alone.
+   the monthly quota is used up (Ctrl+C, or `--max-cycles N`). When the round
+   ends it prints one line per account (`round report`) with its checks, deploys,
+   failures, stops and result. `--no-stop` skips the round, `--refresh` only
+   restarts the stopped ones and leaves the running ones alone.
 
 One account
 -----------
@@ -963,6 +964,58 @@ def _settle(account: "Account", name: str,
     return codespace, state
 
 
+def _round_stats(account: "Account", stats: dict[str, dict]) -> dict:
+    """The per-account row of the round report."""
+    key = account.key or account.login or "?"
+    entry = stats.get(key)
+    if entry is None:
+        entry = stats[key] = {
+            "key": key, "login": account.login or key,
+            "codespace": "", "state": "", "url": "",
+            "checks": 0, "deploys": 0, "failures": 0, "stops": 0,
+            "skipped": 0, "read_errors": 0, "left": 0, "quota": "",
+            "next": None, "error": "", "endless": True,
+        }
+    return entry
+
+
+def _round_result(entry: dict) -> str:
+    """The result column of one row: what happened to that codespace."""
+    if entry["quota"]:
+        return "quota used up, dropped"
+    if entry["next"] is not None:
+        return ("deployed, next "
+                + time.strftime("%H:%M", time.localtime(entry["next"])))
+    if entry["deploys"]:
+        return "deployed, no new timer" if entry["endless"] else "deployed"
+    if entry["left"]:
+        return "still running, left alone"
+    if entry["skipped"]:
+        return f"dropped ({entry['state'] or 'dead'})"
+    if entry["read_errors"]:
+        return "could not read it"
+    if entry["failures"]:
+        return "FAILED"
+    if entry["stops"]:
+        return "stopped, not restarted"
+    return "-"
+
+
+def round_report(stats: dict[str, dict]) -> None:
+    """One line per account: deployed ok, failed, stopped, dropped or quota."""
+    if not stats:
+        return
+    log("round report:")
+    log(f"  {'account':<16} {'codespace':<30} {'checks':>6} {'deploy':>6} "
+        f"{'fail':>4} {'stop':>4}  result")
+    for entry in stats.values():
+        name = entry["codespace"] or "-"
+        log(f"  {entry['login'][:16]:<16} {name[:30]:<30} "
+            f"{entry['checks']:>6} {entry['deploys']:>6} "
+            f"{entry['failures']:>4} {entry['stops']:>4}  "
+            f"{_round_result(entry)}")
+
+
 def recycle_round(args: argparse.Namespace,
                   entered: list[tuple[float, str, "Account"]]) -> bool:
     """Recycle every codespace until GitHub refuses to start it (quota).
@@ -976,6 +1029,10 @@ def recycle_round(args: argparse.Namespace,
     queue and the round keeps going, so the accounts mine until GitHub reports
     the monthly quota as used up (that account is then marked blocked and
     dropped from the round).
+
+    When the round ends (queue empty, `--max-cycles`, Ctrl+C) a report with one
+    line per account is printed: how many checks/deploys it got, whether the
+    deploy worked and when its next check is due.
 
     Ctrl+C ends the round; `--max-cycles N` caps the number of checks.
     `--refresh` keeps the first half only: stopped ones are deployed again,
@@ -993,116 +1050,161 @@ def recycle_round(args: argparse.Namespace,
         + (f", --max-cycles {args.max_cycles}" if args.max_cycles else "") + ").")
     ok_all = True
     checks = redeployed = stopped = skipped = 0
-    while pending:
-        if args.max_cycles and checks >= args.max_cycles:
-            log(f"--max-cycles {args.max_cycles} reached; {len(pending)} "
-                f"codespace(s) still queued.")
-            break
-        due, name, account = pending.pop(0)
-        delay = due - time.time()
-        if delay > 0:
-            log(f"waiting {delay / 60:.1f} min before checking {name} ...")
-            time.sleep(delay)
-        checks += 1
-        try:
-            _codespace, state = _settle(account, name)
-        except ApiError as error:
-            log(f"could not read {name}: {error}")
-            ok_all = False
-            continue
-        if state in DEAD_STATES:
-            log(f"{name} is {state}; nothing can be deployed in it, dropped from "
-                f"the round.")
-            skipped += 1
-            continue
-        if state in RUNNING_STATES or state in PENDING_STATES:
-            log(f"{name} is still {state} after {args.stop_delay:g} min; stopping it.")
-            try:
-                stop_codespace(account.token, name)
-                stopped += 1
-            except (ApiError, RuntimeError) as error:
-                log(f"could not stop {name}: {error}")
-                ok_all = False
-            else:
-                if args.stop_break > 0:
-                    log(f"resting {args.stop_break:g} min before deploying "
-                        f"{name} again ...")
-                    time.sleep(args.stop_break * 60.0)
-                log(f"deploying {name} again ...")
-        else:
-            log(f"{name} is {state or 'stopped'}: the idle timeout closed it "
-                f"early; deploying again ...")
-
-        new_due = None
-        attempt = 0
-        while True:
-            attempt += 1
-            try:
-                result = run_pipeline(account, args, args.start_timeout)
-            except QuotaBlocked as error:
-                mark_quota_blocked(account.key, str(error), account.login)
-                log(f"{name}: the monthly quota is used up; dropped from the "
-                    f"round.")
+    stats: dict[str, dict] = {}
+    try:
+        while pending:
+            if args.max_cycles and checks >= args.max_cycles:
+                log(f"--max-cycles {args.max_cycles} reached; {len(pending)} "
+                    f"codespace(s) still queued.")
                 break
-            except (ApiError, RuntimeError, TimeoutError) as error:
-                log(f"deploying {name} again failed: {error}")
-                if attempt <= args.retries:
-                    log(f"retry {attempt}/{args.retries} in "
-                        f"{args.retry_delay:g}s ...")
-                    time.sleep(args.retry_delay)
-                    continue
+            due, name, account = pending.pop(0)
+            entry = _round_stats(account, stats)
+            entry["codespace"] = name
+            entry["checks"] += 1
+            delay = due - time.time()
+            if delay > 0:
+                log(f"waiting {delay / 60:.1f} min before checking {name} ...")
+                time.sleep(delay)
+            checks += 1
+            try:
+                _codespace, state = _settle(account, name)
+            except ApiError as error:
+                log(f"could not read {name}: {error}")
+                entry["read_errors"] += 1
+                entry["error"] = str(error)
                 ok_all = False
-                break
-            if result.ok:
-                mark_quota_ok(account.key, account.login)
-                redeployed += 1
-                if result.codespace:
-                    name = result.codespace
-                if result.entered_at is not None:
-                    new_due = result.entered_at + args.stop_delay * 60.0
-                    log(f"deployed again: {name} (next check in "
-                        f"{args.stop_delay:g} min)")
+                continue
+            entry["state"] = state or "stopped"
+            if state in DEAD_STATES:
+                log(f"{name} is {state}; nothing can be deployed in it, dropped from "
+                    f"the round.")
+                entry["skipped"] += 1
+                skipped += 1
+                continue
+            if state in RUNNING_STATES or state in PENDING_STATES:
+                log(f"{name} is still {state} after {args.stop_delay:g} min; stopping it.")
+                try:
+                    stop_codespace(account.token, name)
+                    entry["stops"] += 1
+                    stopped += 1
+                except (ApiError, RuntimeError) as error:
+                    log(f"could not stop {name}: {error}")
+                    entry["error"] = str(error)
+                    ok_all = False
                 else:
-                    log(f"deployed again: {name}; no entry time, dropped from the "
-                        f"round.")
+                    if args.stop_break > 0:
+                        log(f"resting {args.stop_break:g} min before deploying "
+                            f"{name} again ...")
+                        time.sleep(args.stop_break * 60.0)
+                    log(f"deploying {name} again ...")
             else:
-                ok_all = False
-            break
-        if new_due is not None:
-            pending.append((new_due, name, account))
-            pending.sort()
-    log(f"round: {checks} check(s), {redeployed} deployed again, {stopped} "
-        f"stopped, {skipped} skipped.")
+                log(f"{name} is {state or 'stopped'}: the idle timeout closed it "
+                    f"early; deploying again ...")
+
+            new_due = None
+            attempt = 0
+            while True:
+                attempt += 1
+                try:
+                    result = run_pipeline(account, args, args.start_timeout)
+                except QuotaBlocked as error:
+                    mark_quota_blocked(account.key, str(error), account.login)
+                    log(f"{name}: the monthly quota is used up; dropped from the "
+                        f"round.")
+                    entry["quota"] = "used up"
+                    entry["error"] = str(error)
+                    break
+                except (ApiError, RuntimeError, TimeoutError) as error:
+                    log(f"deploying {name} again failed: {error}")
+                    entry["failures"] += 1
+                    entry["error"] = str(error)
+                    if attempt <= args.retries:
+                        log(f"retry {attempt}/{args.retries} in "
+                            f"{args.retry_delay:g}s ...")
+                        time.sleep(args.retry_delay)
+                        continue
+                    ok_all = False
+                    break
+                if result.ok:
+                    mark_quota_ok(account.key, account.login)
+                    redeployed += 1
+                    if result.codespace:
+                        name = result.codespace
+                    entry["codespace"] = name
+                    entry["deploys"] += 1
+                    entry["url"] = result.url or ""
+                    if result.entered_at is not None:
+                        new_due = result.entered_at + args.stop_delay * 60.0
+                        log(f"deployed again: {name} (next check in "
+                            f"{args.stop_delay:g} min)")
+                    else:
+                        log(f"deployed again: {name}; no entry time, dropped from the "
+                            f"round.")
+                else:
+                    entry["failures"] += 1
+                    ok_all = False
+                break
+            entry["next"] = new_due
+            if new_due is not None:
+                pending.append((new_due, name, account))
+                pending.sort()
+    finally:
+        log(f"round: {checks} check(s), {redeployed} deployed again, {stopped} "
+            f"stopped, {skipped} skipped.")
+        round_report(stats)
     return ok_all
 
 
 def refresh_round(args: argparse.Namespace,
                   entered: list[tuple[float, str, "Account"]]) -> bool:
+    """Deploy the codespaces GitHub stopped early, leave the running ones."""
     if not entered:
         log("no codespace was entered; nothing to refresh.")
         return True
     ok_all = True
-    for _due, name, account in sorted(entered):
-        try:
-            _codespace, state = _settle(account, name)
-        except ApiError as error:
-            log(f"could not read {name}: {error}")
-            ok_all = False
-            continue
-        if state in RUNNING_STATES or state in PENDING_STATES:
-            log(f"{name} is still {state}; leaving it running.")
-            continue
-        log(f"{name} is {state or 'stopped'}; starting and deploying again ...")
-        try:
-            result = run_pipeline(account, args, args.start_timeout)
-            if not result.ok:
+    stats: dict[str, dict] = {}
+    try:
+        for _due, name, account in sorted(entered):
+            entry = _round_stats(account, stats)
+            entry["codespace"] = name
+            entry["checks"] += 1
+            entry["endless"] = False
+            try:
+                _codespace, state = _settle(account, name)
+            except ApiError as error:
+                log(f"could not read {name}: {error}")
+                entry["read_errors"] += 1
+                entry["error"] = str(error)
                 ok_all = False
-        except QuotaBlocked as error:
-            mark_quota_blocked(account.key, str(error), account.login)
-            ok_all = False
-        except (ApiError, RuntimeError, TimeoutError) as error:
-            log(f"refresh of {name} failed: {error}")
-            ok_all = False
+                continue
+            entry["state"] = state or "stopped"
+            if state in RUNNING_STATES or state in PENDING_STATES:
+                log(f"{name} is still {state}; leaving it running.")
+                entry["left"] += 1
+                continue
+            log(f"{name} is {state or 'stopped'}; starting and deploying again ...")
+            try:
+                result = run_pipeline(account, args, args.start_timeout)
+                if result.ok:
+                    entry["deploys"] += 1
+                    entry["url"] = result.url or ""
+                    if result.codespace:
+                        entry["codespace"] = result.codespace
+                else:
+                    entry["failures"] += 1
+                    ok_all = False
+            except QuotaBlocked as error:
+                mark_quota_blocked(account.key, str(error), account.login)
+                entry["quota"] = "used up"
+                entry["error"] = str(error)
+                ok_all = False
+            except (ApiError, RuntimeError, TimeoutError) as error:
+                log(f"refresh of {name} failed: {error}")
+                entry["failures"] += 1
+                entry["error"] = str(error)
+                ok_all = False
+    finally:
+        round_report(stats)
     return ok_all
 
 

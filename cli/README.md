@@ -167,6 +167,29 @@ start because the monthly quota is used up (that account is marked blocked and
 dropped from the round). The round is **endless by default**: Ctrl+C ends it,
 `--max-cycles N` stops it after N checks, and `--no-stop` skips it entirely.
 
+### The report at the end of a round
+
+When the round ends (queue empty, `--max-cycles`, or Ctrl+C) every account that
+was handled gets one line in the terminal and in the log file:
+
+```text
+[04:31:07] round: 3 check(s), 2 deployed again, 1 stopped, 0 skipped.
+[04:31:07] round report:
+[04:31:07]   account          codespace                      checks deploy fail stop  result
+[04:31:07]   Michal6693       congenial-space-succotash-pg9      3      2    0    1  deployed, next 05:31
+[04:31:07]   anis42           orange-spoon-964g7x664x6437j       1      0    1    0  FAILED
+[04:31:07]   siyam            refactored-enigma-rrw4pvq657g      1      0    0    0  quota used up, dropped
+```
+
+- `checks` — how many times the round looked at that account;
+- `deploy` — deploys that finished ok, `fail` — failed attempts (after the
+  retries), `stop` — codespaces the round stopped;
+- `result` — `deployed, next HH:MM` (the next check of that codespace),
+  `FAILED`, `quota used up, dropped`, `dropped (<state>)`, `still running,
+  left alone` (`--refresh`) or `could not read it`.
+
+`--refresh` prints the same table after its single pass.
+
 `--refresh` keeps only the first row of the table: stopped codespaces are
 deployed again, running ones are left alone, and the round ends after one pass
 instead of recycling. `--refresh` cannot be combined with `--no-stop` or
