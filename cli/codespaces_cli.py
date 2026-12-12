@@ -17,8 +17,8 @@ Pipeline per account
 1. pick the codespace of `--repo` (or create one from that repository),
 2. start it when GitHub stopped it and wait until it is available,
 3. wait until SSH answers,
-4. write `docker-compose.yml`, run `docker compose down` / `up -d`, wait for
-   the `debian_gui` container,
+4. write `docker-compose.yml`, run `docker compose down` / `up -d` (a leftover
+   `debian_gui` container is removed by name first), wait for the container,
 5. wait for the forwarded port (default 6080), set it public, wait until the
    webtop answers,
 6. clone `--clone` inside the container and start `--deploy` detached,
@@ -917,8 +917,23 @@ def write_compose(token: str, name: str) -> None:
 
 
 def docker_up(token: str, name: str) -> None:
+    """(Re)create the webtop container, clearing a leftover `debian_gui` first."""
     ssh(token, name, "docker compose down >/dev/null 2>&1 || true", timeout=120)
+    # `compose down` only removes containers that belong to this compose
+    # project. A container started from an older compose file in another folder
+    # (or by hand) still holds the fixed name `debian_gui`, and `up` then dies
+    # with `Conflict. The container name "/debian_gui" is already in use`. Drop
+    # the old one by name first: it is the container this deploy replaces.
+    ssh(token, name,
+        f"docker rm -f {DEFAULT_CONTAINER} >/dev/null 2>&1 || true", timeout=60)
     code, out, err = ssh(token, name, "docker compose up -d", timeout=180)
+    if code != 0 and "already in use" in (err or out).lower():
+        # A container that restarts itself can take the name back between the
+        # removal and `up`; remove it once more and give compose a second go.
+        ssh(token, name,
+            f"docker rm -f {DEFAULT_CONTAINER} >/dev/null 2>&1 || true",
+            timeout=60)
+        code, out, err = ssh(token, name, "docker compose up -d", timeout=180)
     if code != 0:
         raise RuntimeError(f"docker compose up failed: {(err or out)[:600]}")
     log("docker compose up -d")

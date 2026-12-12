@@ -327,4 +327,6 @@ to the devcontainer config and use `--require-port`. For a local URL:
 | `repository ... is not visible with this token` | the account cannot see `--repo`; pass another `--repo` or `--codespace` |
 | SSH never answers | no SSH key registered for the account, or the codespace is still starting; check `gh codespace ssh -c NAME` by hand |
 | port 404 / empty `gh codespace ports` | see the forwarded port caveat above |
+| `Conflict. The container name "/debian_gui" is already in use` | a container from an older run holds the fixed name; the deploy now runs `docker rm -f debian_gui` before `docker compose up -d`, so it clears by itself (if it still happens, stop the codespace once and deploy again) |
+| `HTTP 402 ... There is a billing issue` | GitHub refuses to start that codespace: the account's payment method or spending limit needs attention. This is not the monthly quota, so the account is not marked blocked and is tried again next run |
 | `no token in ...` | the token file is empty or `--profile` matches nothing |
