@@ -321,7 +321,8 @@ files:
   There is a billing issue` reply counts as quota too: it is what the API
   returns when the monthly free usage is gone (the web UI shows the quota as
   used up), so the account is written as blocked instead of failing on every
-  run;
+  run. Any `402` counts, whatever the text: a create is refused with the short
+  `{"message": "Usage not allowed"}`, with no billing sentence at all;
 - the account is then written as blocked until the 1st of the next month
   (`until`), so later passes, later loops and later runs try it again on that
   date, not before. When every selected account is blocked, the run exits
@@ -374,5 +375,6 @@ to the devcontainer config and use `--require-port`. For a local URL:
 | port 404 / empty `gh codespace ports` | see the forwarded port caveat above |
 | `Conflict. The container name "/debian_gui" is already in use` | a container from an older run holds the fixed name; the deploy now runs `docker rm -f debian_gui` before `docker compose up -d`, so it clears by itself (if it still happens, stop the codespace once and deploy again) |
 | `HTTP 402 ... There is a billing issue` | the API reply when the monthly free usage is gone: it is treated as quota, so the account is marked blocked until the 1st and skipped (if the payment method is the real problem, fix it in GitHub billing and delete the account's entry from `codespaces-quota.json`) |
+| `HTTP 402 /user/codespaces: Usage not allowed` on a create | the same quota answer in its short form (GitHub sends no billing text on a create); any 402 is treated as quota, so the account is blocked until the 1st instead of being retried and counted as a failure. A brand-new account can also get it when GitHub has flagged the account, which does not clear on the 1st |
 | `no token in ...` | the token file is empty or `--profile` matches nothing |
 | `[SSL: CERTIFICATE_VERIFY_FAILED] ... unable to get local issuer certificate` | the Python has no usable trust store. Linux: install `ca-certificates` (`apt install ca-certificates` / `apk add ca-certificates`), or `--ca-bundle`, or `pip install certifi`. Windows: run `python cli/add_tokens.py --check-tls`; `pip install certifi` (pip brings its own bundle) or `--ca-bundle` pointing at pip's `cacert.pem` fixes it, exporting the store only helps when the root is in the store. Both scripts also use `certifi` and pip's vendored bundle automatically; `--insecure` is the last resort |

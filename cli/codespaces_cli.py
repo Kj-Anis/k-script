@@ -237,7 +237,18 @@ DEAD_STATES = {"deleted", "failed", "archived", "moved"}
 QUOTA_RE = re.compile(
     r"out of monthly|monthly free|free usage|budget|spending limit|"
     r"codespaces usage|quota|included (codespaces )?(hours|storage)|"
-    r"billing issue|usage of this codespace is currently disallowed", re.I)
+    r"billing issue|usage of this codespace is currently disallowed|"
+    r"usage not allowed", re.I)
+
+
+def is_quota_error(error: "ApiError") -> bool:
+    """402 is the answer when Codespaces usage is blocked for the account.
+
+    GitHub sends it both as the billing text ("There is a billing issue ...")
+    and, on a create, as the short "Usage not allowed"; the status alone is
+    the reliable part, the message is kept for the log and for older replies.
+    """
+    return error.status == 402 or bool(QUOTA_RE.search(error.message))
 
 
 def _state_dir() -> Path:
@@ -967,7 +978,7 @@ def ensure_available(token: str, codespace: dict, start_timeout: float) -> dict:
             started = start_codespace(token, name)
             codespace = started if started.get("name") else get_codespace(token, name)
         except ApiError as error:
-            if QUOTA_RE.search(error.message):
+            if is_quota_error(error):
                 raise QuotaBlocked(error.message) from None
             if error.status == 409 and "already running" in error.message.lower():
                 codespace = get_codespace(token, name)
@@ -1107,7 +1118,7 @@ def run_pipeline(account: Account, args: argparse.Namespace,
                                          args.idle_timeout or None, None)
         except ApiError as error:
             # GitHub refuses the creation too when the monthly quota is gone.
-            if QUOTA_RE.search(error.message):
+            if is_quota_error(error):
                 raise QuotaBlocked(error.message) from None
             raise
     name = codespace["name"]
