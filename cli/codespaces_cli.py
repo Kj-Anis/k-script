@@ -1100,7 +1100,7 @@ def run_pipeline(account: Account, args: argparse.Namespace,
     token = account.token
     codespace = find_codespace(token, args.codespace, args.repo)
     if codespace is None:
-        if not args.create:
+        if args.no_create:
             raise RuntimeError(f"no codespace for {args.repo!r} and --no-create is set")
         try:
             codespace = create_codespace(token, args.repo, args.machine,
@@ -1696,7 +1696,7 @@ def keepalive_loop(args: argparse.Namespace,
                     f"docker inspect -f '{{{{.State.Running}}}}' {DEFAULT_CONTAINER} "
                     f"2>/dev/null || echo missing", timeout=60)
                 if not out.strip().endswith("true"):
-                    log(f"keepalive: container {args.container} is not running; "
+                    log(f"keepalive: container {DEFAULT_CONTAINER} is not running; "
                         f"restarting it ...")
                     docker_up(account.token, name)
                 code, out, _err = container_exec(
