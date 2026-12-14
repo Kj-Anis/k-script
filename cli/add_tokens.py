@@ -62,6 +62,19 @@ _SSL_CONTEXT: "ssl.SSLContext | None" = None
 SSL_INSECURE = False
 
 
+def pip_bundle() -> str:
+    """The certifi copy pip vendors; pip can update it without the system store.
+
+    pip verifies its own downloads with this bundle, so `python -m pip install
+    certifi` also works on a machine whose Python cannot verify anything.
+    """
+    try:
+        from pip._vendor import certifi as pip_certifi
+        return pip_certifi.where()
+    except (ImportError, OSError, AttributeError, ValueError):
+        return ""
+
+
 def ssl_context() -> "ssl.SSLContext":
     """A TLS context that can verify GitHub even without a system CA store."""
     global _SSL_CONTEXT
@@ -119,9 +132,10 @@ def ssl_help(reason: str) -> str:
     if any(hint in reason for hint in TLS_HINTS):
         if os.name == "nt":
             return (reason + " (no usable CA store: install certifi "
-                    "(python -m pip install certifi), export the Windows root "
-                    "store to a PEM and pass --ca-bundle, or run --check-tls "
-                    "for details; --insecure disables verification)")
+                    "(python -m pip install certifi, it brings its own bundle), "
+                    "or pass --ca-bundle with a PEM (pip's own bundle is the "
+                    "'pip certifi' line of --check-tls); --insecure disables "
+                    "verification)")
         return (reason + " (no CA store: install ca-certificates, download a "
                 "ca-bundle and set SSL_CERT_FILE, or use --ca-bundle; "
                 "--insecure disables verification)")
@@ -149,6 +163,7 @@ def check_tls(host: str = "api.github.com", port: int = 443) -> int:
         print(f"certifi       : {certifi.where()}")
     except (ImportError, OSError):
         print("certifi       : not installed")
+    print(f"pip certifi   : {pip_bundle() or '-'}")
     if os.name == "nt":
         try:
             roots = ssl.enum_certificates("ROOT") or []
