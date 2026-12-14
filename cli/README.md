@@ -87,7 +87,23 @@ and only the first 12 characters of a token are printed.
 
 `--ca-bundle PATH` and `--insecure` work here too; a VPS without a CA store
 (otherwise every check fails with `CERTIFICATE_VERIFY_FAILED`) needs
-`apt install ca-certificates` or one of those flags.
+`apt install ca-certificates` or one of those flags. On a **Windows** host the
+same error is a Python that does not read the Windows certificate store:
+`python cli/add_tokens.py --check-tls` prints the Python/OpenSSL version, the
+paths it would use, the number of certificates in the `ROOT` store and one real
+handshake, so the cause is visible before any token is pasted. The usual fixes
+are `python -m pip install certifi`, or exporting the store to a PEM and passing
+`--ca-bundle` (works offline):
+
+```powershell
+$out = "C:\certs\windows-roots.pem"
+New-Item -ItemType Directory (Split-Path $out) -Force | Out-Null
+Get-ChildItem Cert:\LocalMachine\Root, Cert:\CurrentUser\Root |
+  ForEach-Object { "-----BEGIN CERTIFICATE-----";
+                   [Convert]::ToBase64String($_.RawData, 'InsertLineBreaks');
+                   "-----END CERTIFICATE-----" } |
+  Set-Content -Path $out -Encoding ascii
+```
 
 ## Common commands
 
@@ -341,4 +357,4 @@ to the devcontainer config and use `--require-port`. For a local URL:
 | `Conflict. The container name "/debian_gui" is already in use` | a container from an older run holds the fixed name; the deploy now runs `docker rm -f debian_gui` before `docker compose up -d`, so it clears by itself (if it still happens, stop the codespace once and deploy again) |
 | `HTTP 402 ... There is a billing issue` | the API reply when the monthly free usage is gone: it is treated as quota, so the account is marked blocked until the 1st and skipped (if the payment method is the real problem, fix it in GitHub billing and delete the account's entry from `codespaces-quota.json`) |
 | `no token in ...` | the token file is empty or `--profile` matches nothing |
-| `[SSL: CERTIFICATE_VERIFY_FAILED] ... unable to get local issuer certificate` | the VPS Python has no trust store (a source build or a minimal image without `ca-certificates`). Install it (`apt install ca-certificates` / `apk add ca-certificates`), or point at a bundle with `--ca-bundle /path/ca-bundle.crt` / `SSL_CERT_FILE`, or `pip install certifi`; both scripts look in the usual `/etc/ssl...` locations and use `certifi` when it is installed. `--insecure` is the last resort (both scripts accept it) |
+| `[SSL: CERTIFICATE_VERIFY_FAILED] ... unable to get local issuer certificate` | the Python has no trust store. Linux/VPS: install `ca-certificates` (`apt install ca-certificates` / `apk add ca-certificates`), point at a bundle with `--ca-bundle /path/ca-bundle.crt` / `SSL_CERT_FILE`, or `pip install certifi`. Windows: the Python does not read the Windows store — run `python cli/add_tokens.py --check-tls`, then `pip install certifi` or export the store to a PEM and pass `--ca-bundle` (the command is in the add-tokens section above). Both scripts look in the usual `/etc/ssl...` and OpenSSL paths and use `certifi` when it is installed; `--insecure` is the last resort |

@@ -162,9 +162,28 @@ def ssl_context() -> "ssl.SSLContext":
     return _SSL_CONTEXT
 
 
+TLS_HINTS = (
+    "CERTIFICATE_VERIFY_FAILED",
+    "certificate verify failed",
+    "unable to get local issuer",
+    "unable to get issuer certificate",
+    "self-signed certificate",
+    "unable to verify the first certificate",
+    "certificate has expired",
+)
+
+
 def ssl_help(reason: str) -> str:
     """Point at the CA fix when TLS verification itself failed."""
-    if "CERTIFICATE_VERIFY_FAILED" in reason or "certificate verify failed" in reason:
+    if "certificate has expired" in reason or "certificate is not yet valid" in reason:
+        return (reason + " (the device clock is wrong: sync the time, then "
+                "retry)")
+    if any(hint in reason for hint in TLS_HINTS):
+        if os.name == "nt":
+            return (reason + " (no usable CA store: install certifi "
+                    "(python -m pip install certifi), export the Windows root "
+                    "store to a PEM and pass --ca-bundle, or run --check-tls "
+                    "for details; --insecure disables verification)")
         return (reason + " (no CA store: install ca-certificates, download a "
                 "ca-bundle and set SSL_CERT_FILE, or use --ca-bundle; "
                 "--insecure disables verification)")

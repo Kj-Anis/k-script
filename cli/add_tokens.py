@@ -100,13 +100,78 @@ def ssl_context() -> "ssl.SSLContext":
     return _SSL_CONTEXT
 
 
+TLS_HINTS = (
+    "CERTIFICATE_VERIFY_FAILED",
+    "certificate verify failed",
+    "unable to get local issuer",
+    "unable to get issuer certificate",
+    "self-signed certificate",
+    "unable to verify the first certificate",
+    "certificate has expired",
+)
+
+
 def ssl_help(reason: str) -> str:
     """Point at the CA fix when TLS verification itself failed."""
-    if "CERTIFICATE_VERIFY_FAILED" in reason or "certificate verify failed" in reason:
+    if "certificate has expired" in reason or "certificate is not yet valid" in reason:
+        return (reason + " (the device clock is wrong: sync the time, then "
+                "retry)")
+    if any(hint in reason for hint in TLS_HINTS):
+        if os.name == "nt":
+            return (reason + " (no usable CA store: install certifi "
+                    "(python -m pip install certifi), export the Windows root "
+                    "store to a PEM and pass --ca-bundle, or run --check-tls "
+                    "for details; --insecure disables verification)")
         return (reason + " (no CA store: install ca-certificates, download a "
                 "ca-bundle and set SSL_CERT_FILE, or use --ca-bundle; "
                 "--insecure disables verification)")
     return reason
+
+
+def check_tls(host: str = "api.github.com", port: int = 443) -> int:
+    """Print what this Python trusts, then try one real TLS handshake."""
+    import platform
+    import socket
+
+    print(f"python        : {platform.python_version()} "
+          f"({platform.architecture()[0]}, {platform.system()})")
+    print(f"openssl       : {ssl.OPENSSL_VERSION}")
+    print(f"SSL_CERT_FILE : {os.environ.get('SSL_CERT_FILE') or '-'}")
+    paths = ssl.get_default_verify_paths()
+    for name in ("openssl_cafile", "openssl_capath", "cafile", "capath"):
+        value = getattr(paths, name, None)
+        mark = ""
+        if value:
+            mark = " (missing)" if name.endswith("file") and not Path(value).is_file() else ""
+        print(f"{name:<14}: {value or '-'}{mark}")
+    try:
+        import certifi
+        print(f"certifi       : {certifi.where()}")
+    except (ImportError, OSError):
+        print("certifi       : not installed")
+    if os.name == "nt":
+        try:
+            roots = ssl.enum_certificates("ROOT") or []
+            print(f"windows ROOT  : {len(roots)} certificates")
+        except (AttributeError, OSError) as error:
+            print(f"windows ROOT  : unavailable ({error})")
+    context = ssl_context()
+    print(f"context       : verify={context.verify_mode.name} "
+          f"hostname={context.check_hostname}")
+    try:
+        with socket.create_connection((host, port), timeout=15) as sock:
+            with context.wrap_socket(sock, server_hostname=host) as tls:
+                print(f"{host}:{port}: TLS ok - {tls.version()} "
+                      f"{tls.cipher()[0]}")
+        return 0
+    except ssl.SSLCertVerificationError as error:
+        message = getattr(error, "verify_message", None) or str(error)
+        print(f"{host}:{port}: TLS failed - {message}")
+        print(f"hint: {ssl_help(message)}")
+        return 1
+    except (OSError, ssl.SSLError) as error:
+        print(f"{host}:{port}: connection failed - {error}")
+        return 1
 
 
 def stamp() -> str:
@@ -355,6 +420,9 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--insecure", action="store_true",
                         help="do not verify TLS certificates (last resort: the "
                              "token can be intercepted)")
+    parser.add_argument("--check-tls", action="store_true",
+                        help="print what this Python trusts and try one TLS "
+                             "handshake, then exit (no token needed)")
     return parser
 
 
@@ -376,6 +444,8 @@ def main(argv: list[str] | None = None) -> int:
             parser.error(f"--ca-bundle: {bundle} is not a PEM bundle "
                          "(no '-----BEGIN CERTIFICATE-----')")
         os.environ["SSL_CERT_FILE"] = str(bundle)
+    if args.check_tls:
+        return check_tls()
     if args.insecure:
         SSL_INSECURE = True
 
