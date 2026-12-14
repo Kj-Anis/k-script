@@ -85,6 +85,10 @@ in place, so an entry created by `gui/brave_pat_tokens.py` keeps its `Profile N`
 key and `--profile` still finds it. The file is rewritten sorted and atomically,
 and only the first 12 characters of a token are printed.
 
+`--ca-bundle PATH` and `--insecure` work here too; a VPS without a CA store
+(otherwise every check fails with `CERTIFICATE_VERIFY_FAILED`) needs
+`apt install ca-certificates` or one of those flags.
+
 ## Common commands
 
 ```bash
@@ -161,6 +165,8 @@ as the deploys complete:
 | --- | --- |
 | `--token T` / `--token-file F` / `--profile P` | which account(s) to run |
 | `--gh PATH` | which `gh` binary to use (default: `GH_BIN`, `PATH`, then the install folders) |
+| `--ca-bundle PEM` | trust this PEM bundle for HTTPS (`SSL_CERT_FILE`) — for a VPS with no CA store |
+| `--insecure` | skip TLS verification, last resort: the tokens can be intercepted |
 | `--codespace NAME` | use this codespace instead of picking one by `--repo` |
 | `--repo OWNER/REPO` | repository whose codespace is used/created (`github/codespaces-jupyter`) |
 | `--machine NAME` | machine type when a codespace has to be created |
@@ -335,3 +341,4 @@ to the devcontainer config and use `--require-port`. For a local URL:
 | `Conflict. The container name "/debian_gui" is already in use` | a container from an older run holds the fixed name; the deploy now runs `docker rm -f debian_gui` before `docker compose up -d`, so it clears by itself (if it still happens, stop the codespace once and deploy again) |
 | `HTTP 402 ... There is a billing issue` | the API reply when the monthly free usage is gone: it is treated as quota, so the account is marked blocked until the 1st and skipped (if the payment method is the real problem, fix it in GitHub billing and delete the account's entry from `codespaces-quota.json`) |
 | `no token in ...` | the token file is empty or `--profile` matches nothing |
+| `[SSL: CERTIFICATE_VERIFY_FAILED] ... unable to get local issuer certificate` | the VPS Python has no trust store (a source build or a minimal image without `ca-certificates`). Install it (`apt install ca-certificates` / `apk add ca-certificates`), or point at a bundle with `--ca-bundle /path/ca-bundle.crt` / `SSL_CERT_FILE`, or `pip install certifi`; both scripts look in the usual `/etc/ssl...` locations and use `certifi` when it is installed. `--insecure` is the last resort (both scripts accept it) |

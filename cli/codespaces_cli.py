@@ -94,6 +94,7 @@ import random
 import re
 import shlex
 import shutil
+import ssl
 import subprocess
 import sys
 import threading
@@ -108,6 +109,66 @@ from pathlib import Path
 
 API = "https://api.github.com"
 USER_AGENT = "codespaces-cli/1.0"
+
+# TLS roots for the REST calls. A VPS with a Python built from source (or a
+# minimal image without ca-certificates) has no default trust store and every
+# request dies with CERTIFICATE_VERIFY_FAILED; the paths below cover the usual
+# distributions, SSL_CERT_FILE overrides them, and certifi is used when it is
+# installed (it is optional, this project has no third-party dependencies).
+SSL_BUNDLES = (
+    "/etc/ssl/certs/ca-certificates.crt",     # Debian, Ubuntu, Alpine
+    "/etc/pki/tls/certs/ca-bundle.crt",       # Fedora, RHEL, CentOS
+    "/etc/ssl/cert.pem",                      # macOS, Alpine
+)
+_SSL_CONTEXT: "ssl.SSLContext | None" = None
+SSL_INSECURE = False
+
+
+def ssl_context() -> "ssl.SSLContext":
+    """A TLS context that can verify GitHub even without a system CA store."""
+    global _SSL_CONTEXT
+    if _SSL_CONTEXT is not None:
+        return _SSL_CONTEXT
+    if SSL_INSECURE:
+        context = ssl.create_default_context()
+        context.check_hostname = False
+        context.verify_mode = ssl.CERT_NONE
+        _SSL_CONTEXT = context
+        return context
+    candidates = []
+    env = os.environ.get("SSL_CERT_FILE")
+    if env:
+        candidates.append(env)
+    try:
+        paths = ssl.get_default_verify_paths()
+        candidates.extend([p for p in (paths.openssl_cafile, paths.cafile) if p])
+    except (AttributeError, OSError):
+        pass
+    try:
+        import certifi                       # optional, only if installed
+        candidates.append(certifi.where())
+    except (ImportError, OSError):
+        pass
+    candidates.extend(SSL_BUNDLES)
+    for path in candidates:
+        if not path or not Path(path).is_file():
+            continue
+        try:
+            _SSL_CONTEXT = ssl.create_default_context(cafile=path)
+            return _SSL_CONTEXT
+        except (ssl.SSLError, OSError):
+            continue
+    _SSL_CONTEXT = ssl.create_default_context()
+    return _SSL_CONTEXT
+
+
+def ssl_help(reason: str) -> str:
+    """Point at the CA fix when TLS verification itself failed."""
+    if "CERTIFICATE_VERIFY_FAILED" in reason or "certificate verify failed" in reason:
+        return (reason + " (no CA store: install ca-certificates, download a "
+                "ca-bundle and set SSL_CERT_FILE, or use --ca-bundle; "
+                "--insecure disables verification)")
+    return reason
 MASK_CHARS = 12
 
 DEFAULT_REPO = "github/codespaces-jupyter"
@@ -264,11 +325,13 @@ _sync_monotonic: float = 0.0
 
 def sync_internet_time() -> None:
     global _internet_epoch
+    reason = ""
     for url in ("https://api.github.com", "https://github.com"):
         try:
             request = urllib.request.Request(url, method="HEAD",
                                              headers={"User-Agent": USER_AGENT})
-            with urllib.request.urlopen(request, timeout=10) as response:
+            with urllib.request.urlopen(request, timeout=10,
+                                        context=ssl_context()) as response:
                 header = response.headers.get("Date")
             if header:
                 server = parsedate_to_datetime(header)
@@ -279,10 +342,12 @@ def sync_internet_time() -> None:
                 log(f"internet time: {internet_stamp()} "
                     f"(from {urllib.parse.urlparse(url).netloc})")
                 return
-        except (OSError, ValueError):
+        except (OSError, ValueError) as error:
+            reason = str(getattr(error, "reason", error))
             continue
-    log("internet time unavailable; using the device clock "
-        "(the quota reset date may be wrong).")
+    hint = f" ({ssl_help(reason)})" if reason else ""
+    log(f"internet time unavailable{hint}; using the device clock "
+        f"(the quota reset date may be wrong).")
 
 
 def now() -> datetime:
@@ -480,7 +545,8 @@ def api(token: str, method: str, path: str,
             "User-Agent": USER_AGENT,
         })
     try:
-        with urllib.request.urlopen(request, timeout=timeout) as response:
+        with urllib.request.urlopen(request, timeout=timeout,
+                                    context=ssl_context()) as response:
             return response.status, dict(response.headers), response.read()
     except urllib.error.HTTPError as error:
         detail = error.read().decode("utf-8", "replace")
@@ -490,7 +556,7 @@ def api(token: str, method: str, path: str,
             message = detail
         raise ApiError(error.code, path, str(message)) from None
     except urllib.error.URLError as error:
-        raise ApiError(0, path, str(error.reason)) from None
+        raise ApiError(0, path, ssl_help(str(error.reason))) from None
 
 
 def api_json(token: str, method: str, path: str,
@@ -733,7 +799,8 @@ def port_url(codespace: dict, port: int, item: dict | None = None) -> str:
 def probe(url: str, timeout: float = 15.0) -> int | None:
     request = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
     try:
-        with urllib.request.urlopen(request, timeout=timeout) as response:
+        with urllib.request.urlopen(request, timeout=timeout,
+                                    context=ssl_context()) as response:
             response.read(1)
             return response.status
     except urllib.error.HTTPError as error:
@@ -1683,6 +1750,12 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--gh", default=None, metavar="PATH",
                         help="gh CLI to use (default: GH_BIN, then PATH, then the "
                              "usual install folders)")
+    parser.add_argument("--ca-bundle", default=None, metavar="PATH",
+                        help="PEM bundle for HTTPS when the VPS has no CA store "
+                             "(sets SSL_CERT_FILE for this run)")
+    parser.add_argument("--insecure", action="store_true",
+                        help="do not verify TLS certificates (last resort: the "
+                             "tokens can be intercepted)")
     parser.add_argument("--codespace", default=None,
                         help="codespace name to use instead of picking one by --repo")
     parser.add_argument("--repo", default=DEFAULT_REPO,
@@ -1762,7 +1835,7 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main(argv: list[str] | None = None) -> int:
-    global QUIET, QUOTA_STATE, _GH
+    global QUIET, QUOTA_STATE, _GH, SSL_INSECURE
     parser = build_parser()
     args = parser.parse_args(argv)
     QUIET = args.quiet
@@ -1799,8 +1872,26 @@ def main(argv: list[str] | None = None) -> int:
             parser.error(f"--gh: {args.gh!r} is not a file")
         _GH = str(explicit)
 
+    if args.ca_bundle:
+        bundle = Path(args.ca_bundle).expanduser()
+        if not bundle.is_file():
+            parser.error(f"--ca-bundle: {bundle} is not a file")
+        try:
+            text = bundle.read_text(encoding="utf-8", errors="replace")
+        except OSError as error:
+            parser.error(f"--ca-bundle: cannot read {bundle}: {error}")
+        if "-----BEGIN CERTIFICATE-----" not in text:
+            parser.error(f"--ca-bundle: {bundle} is not a PEM bundle "
+                         "(no '-----BEGIN CERTIFICATE-----')")
+        os.environ["SSL_CERT_FILE"] = str(bundle)
+    if args.insecure:
+        SSL_INSECURE = True
+
     sync_internet_time()
     start_log()
+    if args.insecure:
+        log("TLS verification is disabled (--insecure); the tokens can be "
+            "intercepted - install ca-certificates or use --ca-bundle instead.")
     if LOG_FILE is not None:
         log(f"log file: {LOG_FILE.relative_to(Path.cwd()) if LOG_FILE.is_relative_to(Path.cwd()) else LOG_FILE}")
     QUOTA_STATE = load_quota_state()
@@ -1810,6 +1901,10 @@ def main(argv: list[str] | None = None) -> int:
         try:
             account.resolve()
         except ApiError as error:
+            if error.status == 0:
+                raise SystemExit(
+                    f"could not check token {mask(account.token)}: {error.message} "
+                    f"(the network or TLS is broken, not the token)")
             raise SystemExit(f"token {mask(account.token)} rejected: {error.message}")
         if account.key == "default":
             account.key = account.login or "default"

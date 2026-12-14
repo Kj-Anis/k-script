@@ -35,7 +35,9 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import re
+import ssl
 import sys
 import urllib.error
 import urllib.request
@@ -47,6 +49,64 @@ USER_AGENT = "codespaces-add-tokens/1.0"
 MASK_CHARS = 12
 MAX_ATTEMPTS = 5
 TOKEN_START = re.compile(r"^(gh[pousr]_|github_pat_)")
+
+# A VPS whose Python has no trust store fails every request with
+# CERTIFICATE_VERIFY_FAILED. These are the usual distribution bundles;
+# SSL_CERT_FILE and an installed certifi take precedence.
+SSL_BUNDLES = (
+    "/etc/ssl/certs/ca-certificates.crt",     # Debian, Ubuntu, Alpine
+    "/etc/pki/tls/certs/ca-bundle.crt",       # Fedora, RHEL, CentOS
+    "/etc/ssl/cert.pem",                      # macOS, Alpine
+)
+_SSL_CONTEXT: "ssl.SSLContext | None" = None
+SSL_INSECURE = False
+
+
+def ssl_context() -> "ssl.SSLContext":
+    """A TLS context that can verify GitHub even without a system CA store."""
+    global _SSL_CONTEXT
+    if _SSL_CONTEXT is not None:
+        return _SSL_CONTEXT
+    if SSL_INSECURE:
+        context = ssl.create_default_context()
+        context.check_hostname = False
+        context.verify_mode = ssl.CERT_NONE
+        _SSL_CONTEXT = context
+        return context
+    candidates = []
+    env = os.environ.get("SSL_CERT_FILE")
+    if env:
+        candidates.append(env)
+    try:
+        paths = ssl.get_default_verify_paths()
+        candidates.extend([p for p in (paths.openssl_cafile, paths.cafile) if p])
+    except (AttributeError, OSError):
+        pass
+    try:
+        import certifi                       # optional, only if installed
+        candidates.append(certifi.where())
+    except (ImportError, OSError):
+        pass
+    candidates.extend(SSL_BUNDLES)
+    for path in candidates:
+        if not path or not Path(path).is_file():
+            continue
+        try:
+            _SSL_CONTEXT = ssl.create_default_context(cafile=path)
+            return _SSL_CONTEXT
+        except (ssl.SSLError, OSError):
+            continue
+    _SSL_CONTEXT = ssl.create_default_context()
+    return _SSL_CONTEXT
+
+
+def ssl_help(reason: str) -> str:
+    """Point at the CA fix when TLS verification itself failed."""
+    if "CERTIFICATE_VERIFY_FAILED" in reason or "certificate verify failed" in reason:
+        return (reason + " (no CA store: install ca-certificates, download a "
+                "ca-bundle and set SSL_CERT_FILE, or use --ca-bundle; "
+                "--insecure disables verification)")
+    return reason
 
 
 def stamp() -> str:
@@ -110,7 +170,8 @@ def api(token: str, path: str, timeout: float = 25.0) -> tuple[int, dict, str]:
             "User-Agent": USER_AGENT,
         })
     try:
-        with urllib.request.urlopen(request, timeout=timeout) as response:
+        with urllib.request.urlopen(request, timeout=timeout,
+                                    context=ssl_context()) as response:
             return (response.status,
                     {k.lower(): v for k, v in response.headers.items()},
                     response.read().decode("utf-8", "replace"))
@@ -119,7 +180,7 @@ def api(token: str, path: str, timeout: float = 25.0) -> tuple[int, dict, str]:
                 {k.lower(): v for k, v in (error.headers or {}).items()},
                 error.read().decode("utf-8", "replace"))
     except (urllib.error.URLError, OSError) as error:
-        return 0, {}, str(getattr(error, "reason", error))
+        return 0, {}, ssl_help(str(getattr(error, "reason", error)))
 
 
 def message_of(body: str) -> str:
@@ -132,10 +193,11 @@ def message_of(body: str) -> str:
 def verify(token: str, timeout: float = 25.0) -> dict:
     """Check a token the way the Codespaces work uses it."""
     result = {"ok": False, "login": "", "scopes": "", "codespaces": "",
-              "error": "", "checked_at": stamp()}
+              "error": "", "network": False, "checked_at": stamp()}
     status, headers, body = api(token, "/user", timeout)
     if status == 0:
         result["error"] = f"could not reach api.github.com: {message_of(body)}"
+        result["network"] = True
         return result
     if status != 200:
         result["error"] = (f"GET /user -> HTTP {status}: "
@@ -150,6 +212,7 @@ def verify(token: str, timeout: float = 25.0) -> dict:
     status, _headers, body = api(token, "/user/codespaces?per_page=100", timeout)
     if status == 0:
         result["error"] = f"could not reach api.github.com: {message_of(body)}"
+        result["network"] = True
         return result
     if status != 200:
         if status == 403:
@@ -286,20 +349,44 @@ def build_parser() -> argparse.ArgumentParser:
                         help="note for new entries")
     parser.add_argument("--timeout", type=float, default=25.0,
                         help="seconds per API request")
+    parser.add_argument("--ca-bundle", default=None, metavar="PATH",
+                        help="PEM bundle for HTTPS when the VPS has no CA store "
+                             "(sets SSL_CERT_FILE for this run)")
+    parser.add_argument("--insecure", action="store_true",
+                        help="do not verify TLS certificates (last resort: the "
+                             "token can be intercepted)")
     return parser
 
 
 def main(argv: list[str] | None = None) -> int:
+    global SSL_INSECURE
     parser = build_parser()
     args = parser.parse_args(argv)
     if args.timeout <= 0:
         parser.error("--timeout must be positive")
+    if args.ca_bundle:
+        bundle = Path(args.ca_bundle).expanduser()
+        if not bundle.is_file():
+            parser.error(f"--ca-bundle: {bundle} is not a file")
+        try:
+            text = bundle.read_text(encoding="utf-8", errors="replace")
+        except OSError as error:
+            parser.error(f"--ca-bundle: cannot read {bundle}: {error}")
+        if "-----BEGIN CERTIFICATE-----" not in text:
+            parser.error(f"--ca-bundle: {bundle} is not a PEM bundle "
+                         "(no '-----BEGIN CERTIFICATE-----')")
+        os.environ["SSL_CERT_FILE"] = str(bundle)
+    if args.insecure:
+        SSL_INSECURE = True
 
     path = Path(args.out).expanduser() if args.out else default_token_file()
     data = load_file(path)
     log(f"token file: {path} ({len(data)} entries)")
     log("tokens are checked against api.github.com; nothing is saved unless "
         "GitHub accepts it.")
+    if args.insecure:
+        log("TLS verification is off (--insecure); the token can be "
+            "intercepted - install ca-certificates or use --ca-bundle instead.")
 
     if args.tokens:
         sources: list[str | None] = list(args.tokens)
@@ -347,6 +434,13 @@ def main(argv: list[str] | None = None) -> int:
                     duplicate += 1
                     log(f"this token is already stored as {key!r}")
                 break
+
+            if check.get("network"):
+                log(f"{index}/{total}: could not check the token - {check['error']}")
+                log("the token was not saved and is not known to be bad; fix the "
+                    "connection/TLS (see --ca-bundle) and run again. Entries saved "
+                    "before this point are kept.")
+                return 1
 
             log(f"{index}/{total}: rejected - {check['error']}")
             if args.tokens:
