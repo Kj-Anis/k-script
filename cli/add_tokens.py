@@ -46,6 +46,10 @@ from pathlib import Path
 
 API = "https://api.github.com"
 USER_AGENT = "codespaces-add-tokens/1.0"
+
+# Bumped whenever the behaviour changes, so a stale copy (an old ZIP download)
+# can be told apart from the current one: `--version` prints it.
+VERSION = "2026-12-16.1"
 MASK_CHARS = 12
 MAX_ATTEMPTS = 5
 TOKEN_START = re.compile(r"^(gh[pousr]_|github_pat_)")
@@ -422,6 +426,9 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--out", default=None,
                         help="token file (default: codespaces-tokens.json in the "
                              "current directory, else in the repository root)")
+    parser.add_argument("--version", action="version",
+                        version=f"%(prog)s {VERSION}",
+                        help="print this build and exit")
     parser.add_argument("--token", dest="tokens", action="append", default=None,
                         help="store this token without the interactive prompts "
                              "(can be repeated)")
@@ -466,6 +473,7 @@ def main(argv: list[str] | None = None) -> int:
 
     path = Path(args.out).expanduser() if args.out else default_token_file()
     data = load_file(path)
+    log(f"add-tokens {VERSION}")
     log(f"token file: {path} ({len(data)} entries)")
     log("tokens are checked against api.github.com; nothing is saved unless "
         "GitHub accepts it.")

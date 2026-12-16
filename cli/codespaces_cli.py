@@ -110,6 +110,10 @@ from pathlib import Path
 API = "https://api.github.com"
 USER_AGENT = "codespaces-cli/1.0"
 
+# Bumped whenever the behaviour changes, so a stale copy (an old ZIP download)
+# can be told apart from the current one: `--version` prints it.
+VERSION = "2026-12-16.1"
+
 # TLS roots for the REST calls. A VPS with a Python built from source (or a
 # minimal image without ca-certificates) has no default trust store and every
 # request dies with CERTIFICATE_VERIFY_FAILED; the paths below cover the usual
@@ -1790,6 +1794,9 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--token", default=None,
                         help="GitHub PAT (codespace scope); overrides --token-file")
+    parser.add_argument("--version", action="version",
+                        version=f"%(prog)s {VERSION}",
+                        help="print this build and exit")
     parser.add_argument("--token-file", default=None,
                         help="codespaces-tokens.json with one {profile: {token}} per account")
     parser.add_argument("--profile", default=None,
@@ -1936,6 +1943,7 @@ def main(argv: list[str] | None = None) -> int:
 
     sync_internet_time()
     start_log()
+    log(f"codespaces-cli {VERSION}")
     if args.insecure:
         log("TLS verification is disabled (--insecure); the tokens can be "
             "intercepted - install ca-certificates or use --ca-bundle instead.")

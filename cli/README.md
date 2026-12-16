@@ -198,6 +198,7 @@ as the deploys complete:
 | flag | meaning |
 | --- | --- |
 | `--token T` / `--token-file F` / `--profile P` | which account(s) to run |
+| `--version` | print this build and exit (`2026-12-16.1`); a copy that does not know the flag is an old ZIP |
 | `--gh PATH` | which `gh` binary to use (default: `GH_BIN`, `PATH`, then the install folders) |
 | `--ca-bundle PEM` | trust this PEM bundle for HTTPS (`SSL_CERT_FILE`) — for a VPS with no CA store |
 | `--insecure` | skip TLS verification, last resort: the tokens can be intercepted |
@@ -378,3 +379,4 @@ to the devcontainer config and use `--require-port`. For a local URL:
 | `HTTP 402 /user/codespaces: Usage not allowed` on a create | the same quota answer in its short form (GitHub sends no billing text on a create); any 402 is treated as quota, so the account is blocked until the 1st instead of being retried and counted as a failure. A brand-new account can also get it when GitHub has flagged the account, which does not clear on the 1st |
 | `no token in ...` | the token file is empty or `--profile` matches nothing |
 | `[SSL: CERTIFICATE_VERIFY_FAILED] ... unable to get local issuer certificate` | the Python has no usable trust store. Linux: install `ca-certificates` (`apt install ca-certificates` / `apk add ca-certificates`), or `--ca-bundle`, or `pip install certifi`. Windows: run `python cli/add_tokens.py --check-tls`; `pip install certifi` (pip brings its own bundle) or `--ca-bundle` pointing at pip's `cacert.pem` fixes it, exporting the store only helps when the root is in the store. Both scripts also use `certifi` and pip's vendored bundle automatically; `--insecure` is the last resort |
+| the TLS hint mentions no `pip certifi` line, or `--version` / `--check-tls` is an unknown option | the copy is an old ZIP download; `git clone`/`git pull` the current `main` (a ZIP is frozen at the moment it was downloaded) |
