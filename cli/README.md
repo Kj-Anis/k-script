@@ -94,7 +94,11 @@ Server image with a few dozen roots and no root for GitHub's chain).
 `python cli/add_tokens.py --check-tls` prints the Python/OpenSSL version, the
 paths it would use, `certifi`, pip's own bundle, the number of certificates in
 the `ROOT` store and one real handshake, so the cause is visible before any
-token is pasted.
+token is pasted. It also prints `trust source` / `trusted CAs` and, when a
+source cannot verify GitHub, moves on to the next one. A bundle can exist and
+still lack the root (an old pip copy on a trimmed image), so the request path
+walks the same list: `SSL_CERT_FILE` → OpenSSL defaults → `certifi` → pip's
+bundle → the distribution bundles → the system store.
 
 Both scripts fall back to `certifi` and then to the bundle pip vendors
 (`pip/_vendor/certifi/cacert.pem`), so the usual fix is offline-safe too:
@@ -198,7 +202,7 @@ as the deploys complete:
 | flag | meaning |
 | --- | --- |
 | `--token T` / `--token-file F` / `--profile P` | which account(s) to run |
-| `--version` | print this build and exit (`2026-12-16.1`); a copy that does not know the flag is an old ZIP |
+| `--version` | print this build and exit (`2026-12-16.2`); a copy that does not know the flag is an old ZIP |
 | `--gh PATH` | which `gh` binary to use (default: `GH_BIN`, `PATH`, then the install folders) |
 | `--ca-bundle PEM` | trust this PEM bundle for HTTPS (`SSL_CERT_FILE`) — for a VPS with no CA store |
 | `--insecure` | skip TLS verification, last resort: the tokens can be intercepted |

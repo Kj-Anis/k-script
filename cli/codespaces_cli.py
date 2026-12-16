@@ -112,7 +112,7 @@ USER_AGENT = "codespaces-cli/1.0"
 
 # Bumped whenever the behaviour changes, so a stale copy (an old ZIP download)
 # can be told apart from the current one: `--version` prints it.
-VERSION = "2026-12-16.1"
+VERSION = "2026-12-16.2"
 
 # TLS roots for the REST calls. A VPS with a Python built from source (or a
 # minimal image without ca-certificates) has no default trust store and every
@@ -125,6 +125,8 @@ SSL_BUNDLES = (
     "/etc/ssl/cert.pem",                      # macOS, Alpine
 )
 _SSL_CONTEXT: "ssl.SSLContext | None" = None
+_SSL_INDEX = 0
+_SSL_PATHS: "list[str | None] | None" = None
 SSL_INSECURE = False
 
 
@@ -141,18 +143,17 @@ def pip_bundle() -> str:
         return ""
 
 
-def ssl_context() -> "ssl.SSLContext":
-    """A TLS context that can verify GitHub even without a system CA store."""
-    global _SSL_CONTEXT
-    if _SSL_CONTEXT is not None:
-        return _SSL_CONTEXT
-    if SSL_INSECURE:
-        context = ssl.create_default_context()
-        context.check_hostname = False
-        context.verify_mode = ssl.CERT_NONE
-        _SSL_CONTEXT = context
-        return context
-    candidates = []
+def ssl_paths() -> "list[str | None]":
+    """Every trust source, best guess first; `None` is the system default.
+
+    An existing file proves nothing (a year-old pip bundle verifies nothing on
+    a trimmed Windows image), so the caller walks this list until a handshake
+    works; see next_ssl_context().
+    """
+    global _SSL_PATHS
+    if _SSL_PATHS is not None:
+        return _SSL_PATHS
+    candidates: list[str] = []
     env = os.environ.get("SSL_CERT_FILE")
     if env:
         candidates.append(env)
@@ -170,16 +171,67 @@ def ssl_context() -> "ssl.SSLContext":
     if pip_path:
         candidates.append(pip_path)
     candidates.extend(SSL_BUNDLES)
-    for path in candidates:
-        if not path or not Path(path).is_file():
-            continue
+    resolved: list[str | None] = [p for p in candidates
+                                  if p and Path(p).is_file()]
+    resolved.append(None)                    # the store, tried last
+    _SSL_PATHS = resolved
+    return resolved
+
+
+def ssl_source() -> str:
+    """The trust source the current context was built from."""
+    paths = ssl_paths()
+    return (paths[min(_SSL_INDEX, len(paths) - 1)] or "the system store")
+
+
+def _ssl_build(path: "str | None") -> "ssl.SSLContext":
+    context = (ssl.create_default_context() if path is None
+               else ssl.create_default_context(cafile=path))
+    if not context.get_ca_certs():
+        raise ssl.SSLError(f"no certificates in {path or 'the system store'}")
+    return context
+
+
+def ssl_context() -> "ssl.SSLContext":
+    """A TLS context that can verify GitHub even without a system CA store."""
+    global _SSL_CONTEXT, _SSL_INDEX
+    if _SSL_CONTEXT is not None:
+        return _SSL_CONTEXT
+    if SSL_INSECURE:
+        context = ssl.create_default_context()
+        context.check_hostname = False
+        context.verify_mode = ssl.CERT_NONE
+        _SSL_CONTEXT = context
+        return context
+    paths = ssl_paths()
+    while _SSL_INDEX < len(paths):
         try:
-            _SSL_CONTEXT = ssl.create_default_context(cafile=path)
+            _SSL_CONTEXT = _ssl_build(paths[_SSL_INDEX])
             return _SSL_CONTEXT
         except (ssl.SSLError, OSError):
-            continue
+            _SSL_INDEX += 1
+    _SSL_INDEX = max(0, len(paths) - 1)
     _SSL_CONTEXT = ssl.create_default_context()
     return _SSL_CONTEXT
+
+
+def next_ssl_context() -> bool:
+    """Move to the next trust source after a verification failure."""
+    global _SSL_CONTEXT, _SSL_INDEX
+    if _SSL_INDEX + 1 >= len(ssl_paths()):
+        return False
+    _SSL_INDEX += 1
+    _SSL_CONTEXT = None
+    ssl_context()
+    return True
+
+
+def reset_ssl() -> None:
+    """Forget the cached context and start again at the first source."""
+    global _SSL_CONTEXT, _SSL_INDEX, _SSL_PATHS
+    _SSL_CONTEXT = None
+    _SSL_INDEX = 0
+    _SSL_PATHS = None
 
 
 TLS_HINTS = (
@@ -596,9 +648,19 @@ def api(token: str, method: str, path: str,
             "User-Agent": USER_AGENT,
         })
     try:
-        with urllib.request.urlopen(request, timeout=timeout,
-                                    context=ssl_context()) as response:
-            return response.status, dict(response.headers), response.read()
+        while True:
+            try:
+                with urllib.request.urlopen(request, timeout=timeout,
+                                            context=ssl_context()) as response:
+                    return (response.status, dict(response.headers),
+                            response.read())
+            except urllib.error.URLError as error:
+                # A bundle can be present and still lack the root (an old pip
+                # copy on a trimmed Windows image): try the next source once.
+                if (isinstance(error.reason, ssl.SSLCertVerificationError)
+                        and next_ssl_context()):
+                    continue
+                raise
     except urllib.error.HTTPError as error:
         detail = error.read().decode("utf-8", "replace")
         try:
@@ -849,15 +911,21 @@ def port_url(codespace: dict, port: int, item: dict | None = None) -> str:
 
 def probe(url: str, timeout: float = 15.0) -> int | None:
     request = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
-    try:
-        with urllib.request.urlopen(request, timeout=timeout,
-                                    context=ssl_context()) as response:
-            response.read(1)
-            return response.status
-    except urllib.error.HTTPError as error:
-        return error.code
-    except (urllib.error.URLError, OSError, ValueError):
-        return None
+    while True:
+        try:
+            with urllib.request.urlopen(request, timeout=timeout,
+                                        context=ssl_context()) as response:
+                response.read(1)
+                return response.status
+        except urllib.error.HTTPError as error:
+            return error.code
+        except urllib.error.URLError as error:
+            if (isinstance(error.reason, ssl.SSLCertVerificationError)
+                    and next_ssl_context()):
+                continue
+            return None
+        except (OSError, ValueError):
+            return None
 
 
 def local_probe(token: str, name: str, port: int) -> int | None:
