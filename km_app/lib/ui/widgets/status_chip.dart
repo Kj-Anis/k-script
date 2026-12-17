@@ -43,13 +43,20 @@ class StatusChip extends StatelessWidget {
         children: [
           Icon(icon ?? Icons.circle, size: icon == null ? 8 : 14, color: color),
           const SizedBox(width: 6),
-          Text(
-            label,
-            style: Theme.of(context).textTheme.labelSmall?.copyWith(
-                  color: color,
-                  fontWeight: FontWeight.w700,
-                  letterSpacing: 0.2,
-                ),
+          // A chip can land in a narrow table column; ellipsis instead of a
+          // RenderFlex overflow.
+          Flexible(
+            child: Text(
+              label,
+              maxLines: 1,
+              softWrap: false,
+              overflow: TextOverflow.ellipsis,
+              style: Theme.of(context).textTheme.labelSmall?.copyWith(
+                    color: color,
+                    fontWeight: FontWeight.w700,
+                    letterSpacing: 0.2,
+                  ),
+            ),
           ),
         ],
       ),

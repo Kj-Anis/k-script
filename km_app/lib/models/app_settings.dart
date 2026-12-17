@@ -33,6 +33,8 @@ class AppSettings {
     this.insecure = false,
     this.theme = AppThemeMode.dark,
     this.source = AccountSourceKind.tokenFile,
+    this.machineName = '',
+    this.fleetStaleHours = 4,
     this.config = const PipelineConfig(),
     this.appwrite = const AppwriteConfig(),
   });
@@ -47,6 +49,14 @@ class AppSettings {
   final bool insecure;
   final AppThemeMode theme;
   final AccountSourceKind source;
+
+  /// What this PC calls itself in the fleet table's `claimedBy` column. Empty
+  /// means "use the host name".
+  final String machineName;
+
+  /// A claim older than this many hours is treated as abandoned.
+  final int fleetStaleHours;
+
   final PipelineConfig config;
   final AppwriteConfig appwrite;
 
@@ -58,6 +68,8 @@ class AppSettings {
     bool? insecure,
     AppThemeMode? theme,
     AccountSourceKind? source,
+    String? machineName,
+    int? fleetStaleHours,
     PipelineConfig? config,
     AppwriteConfig? appwrite,
   }) {
@@ -69,6 +81,8 @@ class AppSettings {
       insecure: insecure ?? this.insecure,
       theme: theme ?? this.theme,
       source: source ?? this.source,
+      machineName: machineName ?? this.machineName,
+      fleetStaleHours: fleetStaleHours ?? this.fleetStaleHours,
       config: config ?? this.config,
       appwrite: appwrite ?? this.appwrite,
     );
@@ -82,6 +96,8 @@ class AppSettings {
         'insecure': insecure,
         'theme': theme.name,
         'source': source.name,
+        'machineName': machineName,
+        'fleetStaleHours': fleetStaleHours,
         'config': config.toJson(),
         'appwrite': appwrite.toJson(),
       };
@@ -101,6 +117,10 @@ class AppSettings {
         (kind) => kind.name == json['source'],
         orElse: () => AccountSourceKind.tokenFile,
       ),
+      machineName: (json['machineName'] ?? '').toString(),
+      fleetStaleHours: json['fleetStaleHours'] is num
+          ? (json['fleetStaleHours'] as num).toInt().clamp(1, 72)
+          : 4,
       config: json['config'] is Map
           ? PipelineConfig.fromJson(Map<String, dynamic>.from(json['config'] as Map))
           : const PipelineConfig(),

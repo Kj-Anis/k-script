@@ -1,8 +1,9 @@
-/// Fetch the account tokens stored in an Appwrite collection.
+/// Read and write the shared fleet table through the Appwrite TablesDB REST
+/// API.
 ///
-/// The app talks to the Appwrite REST API directly (no SDK, no plugin), with
-/// the project id and an API key that can read the collection:
-/// `GET {endpoint}/databases/{db}/collections/{collection}/documents`.
+/// Everything goes through `/tablesdb/{db}/tables/{table}/rows`, the same
+/// endpoint the `appwrite tablesdb` CLI uses. No SDK, no plugin: one HTTPS
+/// client from [TlsService] and the project id plus an API key.
 library;
 
 import 'dart:async';
@@ -10,83 +11,128 @@ import 'dart:convert';
 import 'dart:io';
 
 import '../core/errors.dart';
-import '../models/account.dart';
 import '../models/appwrite_config.dart';
+import '../models/fleet_row.dart';
+import '../models/fleet_snapshot.dart';
+import 'fleet_source.dart';
 import 'tls_service.dart';
 
-class AppwriteFetch {
-  const AppwriteFetch({
-    required this.accounts,
-    required this.total,
-    this.warnings = const [],
-  });
-
-  final List<Account> accounts;
-
-  /// `total` as reported by Appwrite (may exceed what was fetched).
-  final int total;
-  final List<String> warnings;
-}
-
-class AppwriteSource {
+/// Everything Appwrite needs, in the shape the server returns.
+class AppwriteSource implements FleetSource {
   AppwriteSource({required this.tls});
 
   final TlsService tls;
 
-  /// Read every page and map the documents to accounts.
-  Future<AppwriteFetch> fetch(AppwriteConfig config) async {
+  @override
+  Future<FleetSnapshot> fetch(AppwriteConfig config, {String? status}) async {
     final errors = config.validate();
     if (errors.isNotEmpty) {
       throw PipelineException(errors.first);
     }
-    final accounts = <Account>[];
+    final rows = <FleetRow>[];
     final warnings = <String>[];
-    final seenTokens = <String>{};
+    final seen = <String>{};
     var offset = 0;
     var total = 0;
 
-    while (true) {
-      final page = await _documents(config, offset);
-      total = page.total;
-      final documents = page.documents;
-      for (final document in documents) {
-        final account = mapDocument(config, document, warnings);
-        if (account == null) {
+    for (var page = 0; page < 50; page++) {
+      final data = await _request(
+        config,
+        'GET',
+        config.rowsPath(offset: offset, status: status),
+      );
+      total = _int(data['total']);
+      final chunk = _rowsOf(data);
+      for (final item in chunk) {
+        final row = mapRow(item, warnings);
+        if (row == null) {
           continue;
         }
-        if (!seenTokens.add(account.token)) {
-          continue;
+        if (seen.add(row.id)) {
+          rows.add(row);
         }
-        accounts.add(account);
       }
-      offset += documents.length.toInt();
-      if (documents.isEmpty || offset >= total) {
-        break;
-      }
-      if (documents.length < config.pageSize) {
+      offset += chunk.length;
+      if (chunk.isEmpty || chunk.length < config.pageSize || offset >= total) {
         break;
       }
     }
-    return AppwriteFetch(accounts: accounts, total: total, warnings: warnings);
+    return FleetSnapshot(rows: rows, total: total, warnings: warnings);
   }
 
-  Future<AppwritePage> _documents(AppwriteConfig config, int offset) async {
-    final uri = Uri.parse(
-      '${config.normalizedEndpoint}${config.documentsPath(offset: offset)}',
-    );
-    final path = uri.path;
+  @override
+  Future<FleetRow?> getRow(AppwriteConfig config, String id) async {
+    final data = await _request(config, 'GET', config.rowPath(id));
+    final row = mapRow(data, null);
+    return row;
+  }
 
+  @override
+  Future<FleetRow> updateRow(
+    AppwriteConfig config,
+    String id,
+    Map<String, dynamic> data,
+  ) async {
+    final body = await _request(
+      config,
+      'PATCH',
+      config.rowPath(id),
+      payload: {'data': data},
+    );
+    return mapRow(body, null) ?? FleetRow(id: id, login: '', token: '');
+  }
+
+  @override
+  Future<FleetRow> createRow(
+    AppwriteConfig config,
+    Map<String, dynamic> data, {
+    String? rowId,
+  }) async {
+    final body = await _request(
+      config,
+      'POST',
+      config.rowsBasePath,
+      payload: {
+        if (rowId != null && rowId.trim().isNotEmpty) 'rowId': rowId.trim(),
+        'data': data,
+      },
+    );
+    return mapRow(body, null) ??
+        FleetRow(id: rowId ?? '', login: '', token: '');
+  }
+
+  /// One HTTP round trip. Non-2xx becomes an [ApiError] carrying Appwrite's
+  /// `message`, and TLS sources are walked the same way the GitHub client
+  /// does, so a trimmed trust store recovers instead of failing every call.
+  Future<Map<String, dynamic>> _request(
+    AppwriteConfig config,
+    String method,
+    String path, {
+    Map<String, dynamic>? payload,
+  }) async {
+    final uri = Uri.parse('${config.normalizedEndpoint}$path');
     while (true) {
       final client = tls.createClient(timeout: const Duration(seconds: 30));
       try {
-        final request =
-            await client.getUrl(uri).timeout(const Duration(seconds: 30));
+        final request = await client
+            .openUrl(method, uri)
+            .timeout(const Duration(seconds: 30));
         request.headers.set('X-Appwrite-Project', config.projectId.trim());
         request.headers.set('X-Appwrite-Key', config.apiKey.trim());
-        request.headers.set('X-Appwrite-Response-Format', '1.6.0');
+        request.headers.set(
+          'X-Appwrite-Response-Format',
+          appwriteResponseFormat,
+        );
         request.headers.set(HttpHeaders.acceptHeader, 'application/json');
-        final response =
-            await request.close().timeout(const Duration(seconds: 30));
+        if (payload != null) {
+          final bytes = utf8.encode(jsonEncode(payload));
+          request.headers.contentType = ContentType.json;
+          request.headers.contentLength = bytes.length;
+          request.add(bytes);
+        }
+        final response = await request.close().timeout(
+          const Duration(seconds: 30),
+        );
         final body = await response
             .transform(utf8.decoder)
             .join()
@@ -94,85 +140,85 @@ class AppwriteSource {
         if (response.statusCode >= 400) {
           throw ApiError(
             response.statusCode,
-            path,
+            uri.path,
             _messageOf(body) ?? 'Appwrite returned HTTP ${response.statusCode}',
           );
         }
+        if (body.trim().isEmpty) {
+          return const {};
+        }
         final data = jsonDecode(body);
         if (data is! Map) {
-          throw ApiError(response.statusCode, path, 'unexpected Appwrite reply');
+          throw ApiError(
+            response.statusCode,
+            uri.path,
+            'unexpected Appwrite reply',
+          );
         }
-        return AppwritePage(
-          total: data['total'] is num ? (data['total'] as num).toInt() : 0,
-          documents: data['documents'] is List
-              ? [
-                  for (final item in data['documents'] as List)
-                    if (item is Map) Map<String, dynamic>.from(item),
-                ]
-              : const [],
-        );
+        return Map<String, dynamic>.from(data);
       } on HandshakeException {
         if (tls.nextSource()) {
           continue;
         }
-        throw ApiError(0, path, 'TLS verification failed for the Appwrite endpoint');
+        throw ApiError(
+          0,
+          uri.path,
+          'TLS verification failed for the Appwrite endpoint',
+        );
       } on SocketException catch (error) {
-        throw ApiError(0, path, error.message);
+        throw ApiError(0, uri.path, error.message);
       } on TimeoutException {
-        throw ApiError(0, path, 'the Appwrite request timed out');
+        throw ApiError(0, uri.path, 'the Appwrite request timed out');
       } finally {
         client.close(force: true);
       }
     }
   }
 
-  static String _field(Map<String, dynamic> document, String name) {
-    final value = document[name.trim()];
-    return value == null ? '' : value.toString().trim();
+  static List<Map<String, dynamic>> _rowsOf(Map<String, dynamic> data) {
+    final chunk = data['rows'] ?? data['documents'];
+    if (chunk is! List) {
+      return const [];
+    }
+    return [
+      for (final item in chunk)
+        if (item is Map) Map<String, dynamic>.from(item),
+    ];
   }
 
-  /// Map one document to an account. Public so the mapping is testable without
-  /// an Appwrite instance; returns null when the token attribute is missing.
-  static Account? mapDocument(
-    AppwriteConfig config,
-    Map<String, dynamic> document, [
-    List<String>? warnings,
-  ]) {
-    final token = _field(document, config.tokenField);
-    if (token.isEmpty) {
-      warnings?.add(
-        'document ${document['\$id'] ?? '?'} has no '
-        '"${config.tokenField}" value; skipped',
-      );
+  static int _int(Object? value) => value is num ? value.toInt() : 0;
+
+  /// Map one row. Public so the mapping is testable without Appwrite; returns
+  /// null (and records a warning) when the row has no token.
+  static FleetRow? mapRow(Map<String, dynamic> json, [List<String>? warnings]) {
+    final row = FleetRow.fromJson(json);
+    if (!row.hasToken) {
+      final name = row.login.isEmpty ? row.id : row.login;
+      warnings?.add('row $name has no token; skipped');
       return null;
     }
-    final login = _field(document, config.loginField);
-    final note = _field(document, config.noteField);
-    final id = (document['\$id'] ?? '').toString();
-    return Account(
-      key: (login.isNotEmpty ? login : id).trim(),
-      token: token,
-      login: login,
-      note: note,
-      source: AccountSource.appwrite,
-    );
+    return row;
   }
 
-  /// Parse a documents list response (`{total, documents}`).
-  static AppwritePage parsePage(String body) {
+  /// Parse a rows page (`{total, rows}`), exposed for tests.
+  static FleetSnapshot parsePage(String body) {
     final data = jsonDecode(body);
     if (data is! Map) {
       throw const FormatException('unexpected Appwrite reply');
     }
-    final documents = data['documents'];
-    return AppwritePage(
-      total: data['total'] is num ? (data['total'] as num).toInt() : 0,
-      documents: documents is List
-          ? [
-              for (final item in documents)
-                if (item is Map) Map<String, dynamic>.from(item),
-            ]
-          : const [],
+    final map = Map<String, dynamic>.from(data);
+    final rows = <FleetRow>[];
+    final warnings = <String>[];
+    for (final item in _rowsOf(map)) {
+      final row = mapRow(item, warnings);
+      if (row != null) {
+        rows.add(row);
+      }
+    }
+    return FleetSnapshot(
+      rows: rows,
+      total: _int(map['total']),
+      warnings: warnings,
     );
   }
 
@@ -187,11 +233,4 @@ class AppwriteSource {
     }
     return null;
   }
-}
-
-class AppwritePage {
-  const AppwritePage({required this.total, required this.documents});
-
-  final int total;
-  final List<Map<String, dynamic>> documents;
 }

@@ -4,9 +4,12 @@ library;
 import 'package:flutter/material.dart';
 
 import '../../controllers/app_controller.dart';
+import '../../core/clock.dart';
 import '../../core/format.dart';
 import '../../models/account.dart';
 import '../../models/app_settings.dart';
+import '../../models/fleet_row.dart';
+import '../../models/fleet_status.dart';
 import '../app_scope.dart';
 import '../dialogs/appwrite_dialog.dart';
 import '../dialogs/token_dialog.dart';
@@ -128,9 +131,10 @@ class _AccountsViewState extends State<AccountsView> {
             children: [
               Panel(
                 title: 'Where the accounts come from',
-                subtitle: 'Pick the shared token file or read the tokens from '
-                    'the Appwrite collection. The run always uses what is '
-                    'shown below.',
+                subtitle: 'Pick the shared token file, or read the fleet table in '
+                    'Appwrite. With Appwrite, a run claims free accounts and '
+                    'gives them back when it is done, so several PCs can work '
+                    'from the same table.',
                 trailing: StatusChip(
                   label: '${accounts.active.length} loaded',
                   tone: StatusTone.info,
@@ -163,13 +167,54 @@ class _AccountsViewState extends State<AccountsView> {
                           : (app.settings.appwrite.isConfigured
                               ? '${app.settings.appwrite.normalizedEndpoint} · '
                                   'database ${app.settings.appwrite.databaseId} · '
-                                  'collection ${app.settings.appwrite.collectionId}'
+                                  'table ${app.settings.appwrite.collectionId}'
                               : 'The Appwrite connection is not configured yet.'),
                       style: Theme.of(context).textTheme.bodySmall?.copyWith(
                             color: scheme.onSurfaceVariant,
                             fontFamily: 'Consolas',
                           ),
                     ),
+                    if (accounts.source == AccountSourceKind.appwrite &&
+                        accounts.fleet.rows.isNotEmpty) ...[
+                      const SizedBox(height: 14),
+                      Wrap(
+                        spacing: 8,
+                        runSpacing: 8,
+                        children: [
+                          StatusChip(
+                            label: '${accounts.fleet.ready.length} free',
+                            tone: StatusTone.success,
+                            icon: Icons.check_circle_outline_rounded,
+                          ),
+                          StatusChip(
+                            label: '${accounts.fleet.inUse.length} in use',
+                            tone: StatusTone.info,
+                            icon: Icons.lock_clock_outlined,
+                          ),
+                          StatusChip(
+                            label:
+                                '${accounts.fleet.outOfQuota.length} out of quota',
+                            tone: StatusTone.warning,
+                            icon: Icons.hourglass_bottom_rounded,
+                          ),
+                          StatusChip(
+                            label: '${accounts.fleet.suspended.length} suspended',
+                            tone: StatusTone.danger,
+                            icon: Icons.block_rounded,
+                          ),
+                        ],
+                      ),
+                      const SizedBox(height: 8),
+                      Text(
+                        'This PC claims as "${app.machineName}". A claim left '
+                        'behind by a crashed PC is taken over after '
+                        '${app.settings.fleetStaleHours} h.',
+                        style: Theme.of(context).textTheme.bodySmall?.copyWith(
+                              color: scheme.onSurfaceVariant,
+                              height: 1.4,
+                            ),
+                      ),
+                    ],
                     const SizedBox(height: 16),
                     Wrap(
                       spacing: 10,
@@ -301,6 +346,9 @@ class _AccountsViewState extends State<AccountsView> {
                         : _AccountTable(
                             rows: rows,
                             blockedUntil: accounts.blockedUntil,
+                            fleetRowOf: accounts.fleetRowOf,
+                            showFleet:
+                                accounts.source == AccountSourceKind.appwrite,
                             onRemove: (account) => _remove(app, account),
                           ),
               ),
@@ -316,11 +364,15 @@ class _AccountTable extends StatelessWidget {
   const _AccountTable({
     required this.rows,
     required this.blockedUntil,
+    required this.fleetRowOf,
+    required this.showFleet,
     required this.onRemove,
   });
 
   final List<Account> rows;
   final String Function(Account account) blockedUntil;
+  final FleetRow? Function(Account account) fleetRowOf;
+  final bool showFleet;
   final void Function(Account account) onRemove;
 
   @override
@@ -341,6 +393,8 @@ class _AccountTable extends StatelessWidget {
               Expanded(flex: 3, child: Text('LOGIN', style: headerStyle)),
               Expanded(flex: 3, child: Text('KEY / PROFILE', style: headerStyle)),
               Expanded(flex: 4, child: Text('NOTE', style: headerStyle)),
+              if (showFleet)
+                Expanded(flex: 3, child: Text('STATUS', style: headerStyle)),
               Expanded(flex: 3, child: Text('QUOTA', style: headerStyle)),
               const SizedBox(width: 48),
             ],
@@ -358,6 +412,7 @@ class _AccountTable extends StatelessWidget {
             itemBuilder: (context, index) {
               final account = rows[index];
               final until = blockedUntil(account);
+              final fleetRow = showFleet ? fleetRowOf(account) : null;
               return Padding(
                 padding: const EdgeInsets.symmetric(vertical: 9),
                 child: Row(
@@ -390,20 +445,19 @@ class _AccountTable extends StatelessWidget {
                         style: TextStyle(color: scheme.onSurfaceVariant),
                       ),
                     ),
+                    if (showFleet)
+                      Expanded(
+                        flex: 3,
+                        child: Align(
+                          alignment: Alignment.centerLeft,
+                          child: _StatusCell(row: fleetRow),
+                        ),
+                      ),
                     Expanded(
                       flex: 3,
                       child: Align(
                         alignment: Alignment.centerLeft,
-                        child: until.isEmpty
-                            ? const StatusChip(
-                                label: 'ready',
-                                tone: StatusTone.success,
-                              )
-                            : StatusChip(
-                                label: 'blocked until $until',
-                                tone: StatusTone.warning,
-                                icon: Icons.hourglass_bottom_rounded,
-                              ),
+                        child: _QuotaCell(row: fleetRow, until: until),
                       ),
                     ),
                     SizedBox(
@@ -422,5 +476,70 @@ class _AccountTable extends StatelessWidget {
         ),
       ],
     );
+  }
+}
+
+/// `in use` / `free` / `suspended`, straight from the shared row.
+class _StatusCell extends StatelessWidget {
+  const _StatusCell({required this.row});
+
+  final FleetRow? row;
+
+  @override
+  Widget build(BuildContext context) {
+    final scheme = Theme.of(context).colorScheme;
+    final value = row;
+    if (value == null) {
+      return Text('-', style: TextStyle(color: scheme.onSurfaceVariant));
+    }
+    final (tone, icon) = switch (value.status) {
+      FleetStatus.active => (StatusTone.info, Icons.lock_clock_outlined),
+      FleetStatus.inactive => (
+          StatusTone.success,
+          Icons.check_circle_outline_rounded
+        ),
+      FleetStatus.suspended => (StatusTone.danger, Icons.block_rounded),
+    };
+    final label = value.status == FleetStatus.active && value.claimedBy.isNotEmpty
+        ? '${value.status.label} · ${value.claimedBy}'
+        : value.status.label;
+    return StatusChip(label: label, tone: tone, icon: icon);
+  }
+}
+
+/// The quota of the shared row when there is one, the local journal otherwise.
+class _QuotaCell extends StatelessWidget {
+  const _QuotaCell({required this.row, required this.until});
+
+  final FleetRow? row;
+  final String until;
+
+  @override
+  Widget build(BuildContext context) {
+    final value = row;
+    if (value != null) {
+      if (!value.quotaAvailable) {
+        final reset = value.resetAt;
+        return StatusChip(
+          label: reset == null
+              ? 'no quota'
+              : 'no quota until ${formatDate(reset.toLocal())}',
+          tone: StatusTone.warning,
+          icon: Icons.hourglass_bottom_rounded,
+        );
+      }
+      return const StatusChip(
+        label: 'yes',
+        tone: StatusTone.success,
+        icon: Icons.check_circle_outline_rounded,
+      );
+    }
+    return until.isEmpty
+        ? const StatusChip(label: 'ready', tone: StatusTone.success)
+        : StatusChip(
+            label: 'blocked until $until',
+            tone: StatusTone.warning,
+            icon: Icons.hourglass_bottom_rounded,
+          );
   }
 }

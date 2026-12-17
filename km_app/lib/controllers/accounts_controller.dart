@@ -1,5 +1,5 @@
-/// Account list state: the token file, the Appwrite collection and the manual
-/// paste flow.
+/// Account list state: the shared token file and the Appwrite fleet table,
+/// plus the manual paste flow.
 library;
 
 import 'package:flutter/foundation.dart';
@@ -10,9 +10,12 @@ import '../core/format.dart';
 import '../models/account.dart';
 import '../models/app_settings.dart';
 import '../models/appwrite_config.dart';
+import '../models/fleet_row.dart';
+import '../models/fleet_snapshot.dart';
+import '../models/fleet_status.dart';
 import '../models/token_check.dart';
-import '../services/appwrite_source.dart';
 import '../services/codespace_api.dart';
+import '../services/fleet_ledger.dart';
 import '../services/quota_store.dart';
 import '../services/token_store.dart';
 import 'logs_controller.dart';
@@ -21,19 +24,20 @@ class AccountsController extends ChangeNotifier {
   AccountsController({
     required this.api,
     required this.tokenStore,
-    required this.appwrite,
+    required this.ledger,
     required this.quota,
     required this.logs,
   });
 
   final CodespaceApi api;
   final TokenStore tokenStore;
-  final AppwriteSource appwrite;
+  final FleetLedger ledger;
   final QuotaStore quota;
   final LogsController logs;
 
   List<Account> _fileAccounts = const [];
   List<Account> _appwriteAccounts = const [];
+  FleetSnapshot _fleet = FleetSnapshot.empty;
   AccountSourceKind _source = AccountSourceKind.tokenFile;
   bool _loading = false;
   bool _fetching = false;
@@ -43,6 +47,9 @@ class AccountsController extends ChangeNotifier {
   List<Account> get fileAccounts => List.unmodifiable(_fileAccounts);
 
   List<Account> get appwriteAccounts => List.unmodifiable(_appwriteAccounts);
+
+  /// The last read of the shared table (also feeds the fleet counters).
+  FleetSnapshot get fleet => _fleet;
 
   AccountSourceKind get source => _source;
 
@@ -56,11 +63,11 @@ class AccountsController extends ChangeNotifier {
 
   String get tokenFileLabel => tokenStore.file.path;
 
-  /// The list the run uses.
+  /// The list the run shows.
   List<Account> get active => switch (_source) {
-        AccountSourceKind.tokenFile => _fileAccounts,
-        AccountSourceKind.appwrite => _appwriteAccounts,
-      };
+    AccountSourceKind.tokenFile => _fileAccounts,
+    AccountSourceKind.appwrite => _appwriteAccounts,
+  };
 
   /// What the accounts table shows (filtered by the search box).
   List<Account> get filtered {
@@ -77,23 +84,47 @@ class AccountsController extends ChangeNotifier {
     ];
   }
 
-  /// Accounts that may run now (not blocked by the monthly quota).
+  /// The shared row behind an account, when the Appwrite source is selected.
+  FleetRow? fleetRowOf(Account account) {
+    for (final row in _fleet.rows) {
+      if (row.login.toLowerCase() == account.key.toLowerCase() ||
+          row.id == account.key ||
+          (account.login.isNotEmpty &&
+              row.login.toLowerCase() == account.login.toLowerCase())) {
+        return row;
+      }
+    }
+    return null;
+  }
+
+  /// Accounts that may run now: not blocked by the monthly quota, and — when
+  /// the Appwrite fleet is the source — free and in quota in the shared table.
   List<Account> get eligible => [
-        for (final account in active)
-          if (quota.accountBlocked(account).isEmpty) account,
-      ];
+    for (final account in active)
+      if (quota.accountBlocked(account).isEmpty && _fleetAllows(account))
+        account,
+  ];
+
+  bool _fleetAllows(Account account) {
+    if (_source != AccountSourceKind.appwrite) {
+      return true;
+    }
+    final row = fleetRowOf(account);
+    if (row == null) {
+      return true;
+    }
+    return row.status == FleetStatus.inactive &&
+        row.quotaAvailable &&
+        row.hasToken;
+  }
 
   int get blockedCount => active.length - eligible.length;
 
   List<Account> get blockedAccounts => [
-        for (final account in active)
-          if (quota.accountBlocked(account).isNotEmpty) account,
-      ];
-
-  bool get isConfigured => switch (_source) {
-        AccountSourceKind.tokenFile => true,
-        AccountSourceKind.appwrite => appwriteAccounts.isNotEmpty || _fetching,
-      };
+    for (final account in active)
+      if (!_fleetAllows(account) || quota.accountBlocked(account).isNotEmpty)
+        account,
+  ];
 
   void setSource(AccountSourceKind value) {
     if (_source == value) {
@@ -115,8 +146,10 @@ class AccountsController extends ChangeNotifier {
         _error = error;
         logs.error(error);
       }
-      logs.info('loaded ${plural(accounts.length, 'account')} from the token '
-          'file (${tokenStore.file.path})');
+      logs.info(
+        'loaded ${plural(accounts.length, 'account')} from the token '
+        'file (${tokenStore.file.path})',
+      );
     } on Object catch (error) {
       _error = '$error';
       logs.error('could not load the token file: $error');
@@ -131,18 +164,33 @@ class AccountsController extends ChangeNotifier {
     _error = null;
     notifyListeners();
     try {
-      final result = await appwrite.fetch(config);
-      _appwriteAccounts = result.accounts;
-      for (final warning in result.warnings) {
-        logs.warning('appwrite: $warning');
+      final snapshot = await ledger.snapshot(config);
+      _fleet = snapshot;
+      _appwriteAccounts = [for (final row in snapshot.rows) row.toAccount()];
+      for (final warning in snapshot.warnings) {
+        logs.warning('fleet: $warning');
       }
-      logs.success('fetched ${plural(result.accounts.length, 'account')} from '
-          'Appwrite (${result.total} document(s) in the collection)');
+      final ready = snapshot.ready.length;
+      final inUse = snapshot.inUse.length;
+      final suspended = snapshot.suspended.length;
+      logs.success(
+        'read ${plural(snapshot.rows.length, 'row')} from the '
+        'fleet table (${snapshot.total} total): $ready ready, '
+        '$inUse in use, ${snapshot.outOfQuota.length} out of quota'
+        '${suspended == 0 ? '' : ', $suspended suspended'}.',
+      );
     } on Object catch (error) {
       _error = error is ApiError
           ? '${error.message} (HTTP ${error.status})'
           : '$error';
-      logs.error('could not fetch from Appwrite: $_error');
+      // Keep the last good rows on screen, but carry the failure so the fleet
+      // panel can show why it is stale.
+      _fleet = FleetSnapshot(
+        rows: _fleet.rows,
+        total: _fleet.total,
+        error: _error,
+      );
+      logs.error('could not read the fleet table: $_error');
     } finally {
       _fetching = false;
       notifyListeners();
@@ -180,16 +228,20 @@ class AccountsController extends ChangeNotifier {
     return removed;
   }
 
-  /// Merge the fetched Appwrite accounts into the shared token file, so the
-  /// CLI and the browser GUI see the same list.
+  /// Merge the accounts that may run now into the shared token file, so the
+  /// CLI and the browser GUI see the same list. Busy, suspended and
+  /// out-of-quota rows are left out: a stale copy would only make the other
+  /// tools retry an account the fleet already knows is unusable.
   Future<int> importAppwriteToFile() async {
-    if (_appwriteAccounts.isEmpty) {
+    final usable = [for (final row in _fleet.ready) row.toAccount()];
+    if (usable.isEmpty) {
+      logs.warning('there is no free, in-quota account to import.');
       return 0;
     }
     final data = await tokenStore.readRaw();
     final stamp = formatStamp(DateTime.now().toUtc());
     var changed = 0;
-    for (final account in _appwriteAccounts) {
+    for (final account in usable) {
       final key = account.key.isNotEmpty ? account.key : account.login;
       if (key.isEmpty || account.token.isEmpty) {
         continue;
@@ -216,8 +268,10 @@ class AccountsController extends ChangeNotifier {
       data[key] = record;
     }
     await tokenStore.saveRaw(data);
-    logs.success('saved ${plural(_appwriteAccounts.length, 'account')} to the '
-        'token file (${tokenStore.file.path}); $changed changed.');
+    logs.success(
+      'saved ${plural(usable.length, 'account')} to the '
+      'token file (${tokenStore.file.path}); $changed changed.',
+    );
     await loadFile();
     return changed;
   }

@@ -87,6 +87,14 @@ String nextQuotaReset([DateTime? today]) {
   return '${day.year}-${_two(day.month + 1)}-01';
 }
 
+/// [nextQuotaResetMoment] as a UTC instant (midnight on the 1st of next month),
+/// the value the fleet table keeps in `resetAt`.
+DateTime nextQuotaResetMoment([DateTime? today]) {
+  final day = today ?? DateTime.now().toUtc();
+  return DateTime.utc(day.month == 12 ? day.year + 1 : day.year,
+      day.month == 12 ? 1 : day.month + 1, 1);
+}
+
 /// Parse `Wed, 21 Oct 2015 07:28:00 GMT` (the HTTP Date header).
 ///
 /// `DateTime.parse` only understands ISO 8601, so the RFC 1123 form GitHub

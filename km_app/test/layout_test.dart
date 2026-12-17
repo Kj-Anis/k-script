@@ -13,9 +13,15 @@ import 'package:km_app/controllers/accounts_controller.dart';
 import 'package:km_app/controllers/app_controller.dart';
 import 'package:km_app/controllers/run_controller.dart';
 import 'package:km_app/models/app_settings.dart';
+import 'package:km_app/models/appwrite_config.dart';
+import 'package:km_app/models/fleet_row.dart';
+import 'package:km_app/models/fleet_snapshot.dart';
+import 'package:km_app/models/fleet_status.dart';
 import 'package:km_app/models/pipeline_config.dart';
 import 'package:km_app/models/run_mode.dart';
 import 'package:km_app/services/appwrite_source.dart';
+import 'package:km_app/services/fleet_ledger.dart';
+import 'package:km_app/services/fleet_source.dart';
 import 'package:km_app/services/quota_store.dart';
 import 'package:km_app/services/tls_service.dart';
 import 'package:km_app/services/token_store.dart';
@@ -23,6 +29,83 @@ import 'package:km_app/ui/app_scope.dart';
 import 'package:km_app/ui/app_shell.dart';
 
 import 'support/fakes.dart';
+
+/// A read-only fleet table for the layout tests: one row per fleet state, so
+/// every status and quota chip is rendered.
+class StaticFleetSource implements FleetSource {
+  StaticFleetSource(this.rows);
+
+  final List<FleetRow> rows;
+
+  @override
+  Future<FleetSnapshot> fetch(AppwriteConfig config, {String? status}) async =>
+      FleetSnapshot(rows: rows, total: rows.length);
+
+  @override
+  Future<FleetRow?> getRow(AppwriteConfig config, String id) async => null;
+
+  @override
+  Future<FleetRow> updateRow(
+    AppwriteConfig config,
+    String id,
+    Map<String, dynamic> data,
+  ) async =>
+      throw UnimplementedError('the layout test never writes');
+
+  @override
+  Future<FleetRow> createRow(
+    AppwriteConfig config,
+    Map<String, dynamic> data, {
+    String? rowId,
+  }) async =>
+      throw UnimplementedError('the layout test never writes');
+}
+
+List<FleetRow> fleetRows() {
+  final now = DateTime.utc(2026, 12, 17, 9);
+  return [
+    FleetRow(
+      id: 'mapi300',
+      login: 'mapi300',
+      token: 'ghp_${'a' * 36}',
+      status: FleetStatus.active,
+      claimedBy: 'DESKTOP-2',
+      claimedAt: now,
+      lastRunAt: now,
+      lastResult: 'deploying',
+    ),
+    FleetRow(
+      id: 'mapi301',
+      login: 'mapi301',
+      token: 'ghp_${'b' * 36}',
+      lastRunAt: now.subtract(const Duration(days: 2)),
+      lastResult: 'done 2026-12-15 09:00:00 UTC',
+    ),
+    FleetRow(
+      id: 'mapi302',
+      login: 'mapi302',
+      token: 'ghp_${'c' * 36}',
+      quotaAvailable: false,
+      resetAt: DateTime.utc(2027, 1, 1),
+      lastResult: 'no quota until 2027-01-01',
+    ),
+    FleetRow(
+      id: 'mapi303',
+      login: 'mapi303',
+      token: 'ghp_${'d' * 36}',
+      status: FleetStatus.suspended,
+      lastResult: 'HTTP 401',
+    ),
+  ];
+}
+
+const fleetConfig = AppwriteConfig(
+  endpoint: 'https://sgp.cloud.appwrite.io/v1',
+  projectId: 'proj',
+  apiKey: 'key',
+  databaseId: 'git_token',
+  collectionId: 'github_accounts',
+);
 
 /// A [FakeApi] whose clock sync never answers, so the run stays in the
 /// "preparing" state and the busy chrome (top bar, progress, elapsed timer)
@@ -39,6 +122,7 @@ class HangingApi extends FakeApi {
 Future<AppController> testController(
   Directory dir, {
   bool busy = false,
+  bool fleet = false,
   AppThemeMode theme = AppThemeMode.dark,
 }) async {
   final tokens = File('${dir.path}${Platform.pathSeparator}tokens.json');
@@ -83,6 +167,9 @@ Future<AppController> testController(
     stateDir: dir.path,
     ghPath: 'gh',
     theme: theme,
+    source: fleet ? AccountSourceKind.appwrite : AccountSourceKind.tokenFile,
+    machineName: 'test-pc',
+    appwrite: fleetConfig,
     config: const PipelineConfig(accountLimit: 5),
   );
   app.resolvedTokenFile = tokens.path;
@@ -91,13 +178,21 @@ Future<AppController> testController(
   final store = TokenStore(file: tokens, clock: app.clock);
   app.tokenStore = store;
   app.quota = QuotaStore.inDirectory(dir.path, app.clock);
+  final source = AppwriteSource(tls: TlsService());
+  final ledger = FleetLedger(
+    source: fleet ? StaticFleetSource(fleetRows()) : source,
+    clock: app.clock,
+    log: app.logs.add,
+    machine: 'test-pc',
+  );
+  app.fleet = ledger;
   app.accounts = AccountsController(
     api: FakeApi(),
     tokenStore: store,
-    appwrite: AppwriteSource(tls: TlsService()),
+    ledger: ledger,
     quota: app.quota,
     logs: app.logs,
-  );
+  )..setSource(app.settings.source);
   app.run = RunController(
     api: busy ? HangingApi() : FakeApi(),
     probe: FakeProbe(),
@@ -107,6 +202,9 @@ Future<AppController> testController(
   );
   await app.quota.load();
   await app.accounts.loadFile();
+  if (fleet) {
+    await app.accounts.fetchAppwrite(fleetConfig);
+  }
   app.initialized = true;
   if (busy) {
     await app.run.start(
@@ -139,6 +237,7 @@ Future<void> checkAllPages(
   WidgetTester tester,
   Size size, {
   bool busy = false,
+  bool fleet = false,
   AppThemeMode theme = AppThemeMode.dark,
 }) async {
   final errors = <String>[];
@@ -152,7 +251,7 @@ Future<void> checkAllPages(
   AppController? app;
   await tester.runAsync(() async {
     dir = await Directory.systemTemp.createTemp('km_layout');
-    app = await testController(dir!, busy: busy, theme: theme);
+    app = await testController(dir!, busy: busy, fleet: fleet, theme: theme);
   });
   addTearDown(() async {
     final folder = dir;
@@ -218,4 +317,12 @@ void main() {
       theme: AppThemeMode.light,
     );
   });
+
+  for (final size in const [Size(1280, 720), Size(1024, 768), Size(900, 700)]) {
+    testWidgets(
+        'fleet pages fit at ${size.width.toInt()}x${size.height.toInt()}',
+        (tester) async {
+      await checkAllPages(tester, size, fleet: true);
+    });
+  }
 }

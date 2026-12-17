@@ -25,9 +25,6 @@ class _AppwriteDialogState extends State<AppwriteDialog> {
   late final TextEditingController _key;
   late final TextEditingController _database;
   late final TextEditingController _collection;
-  late final TextEditingController _tokenField;
-  late final TextEditingController _loginField;
-  late final TextEditingController _noteField;
 
   bool _showKey = false;
   bool _busy = false;
@@ -42,9 +39,6 @@ class _AppwriteDialogState extends State<AppwriteDialog> {
     _key = TextEditingController(text: _start.apiKey);
     _database = TextEditingController(text: _start.databaseId);
     _collection = TextEditingController(text: _start.collectionId);
-    _tokenField = TextEditingController(text: _start.tokenField);
-    _loginField = TextEditingController(text: _start.loginField);
-    _noteField = TextEditingController(text: _start.noteField);
   }
 
   @override
@@ -55,9 +49,6 @@ class _AppwriteDialogState extends State<AppwriteDialog> {
       _key,
       _database,
       _collection,
-      _tokenField,
-      _loginField,
-      _noteField,
     ]) {
       controller.dispose();
     }
@@ -70,15 +61,6 @@ class _AppwriteDialogState extends State<AppwriteDialog> {
         apiKey: _key.text.trim(),
         databaseId: _database.text.trim(),
         collectionId: _collection.text.trim(),
-        tokenField: _tokenField.text.trim().isEmpty
-            ? _start.tokenField
-            : _tokenField.text.trim(),
-        loginField: _loginField.text.trim().isEmpty
-            ? _start.loginField
-            : _loginField.text.trim(),
-        noteField: _noteField.text.trim().isEmpty
-            ? _start.noteField
-            : _noteField.text.trim(),
       );
 
   Future<void> _save(AppController app, {bool fetch = false}) async {
@@ -122,9 +104,10 @@ class _AppwriteDialogState extends State<AppwriteDialog> {
             mainAxisSize: MainAxisSize.min,
             children: [
               Text(
-                'The app reads the token documents over the REST API with the '
-                'project id and an API key that has documents.read on the '
-                'collection. Nothing is stored anywhere else.',
+                'KM reads and updates the fleet table over the REST API with '
+                'the project id and an API key that can read and write rows '
+                '(rows.read, rows.write). The key is kept only in the local '
+                'settings file.',
                 style: Theme.of(context).textTheme.bodySmall?.copyWith(
                       color: scheme.onSurfaceVariant,
                       height: 1.45,
@@ -189,7 +172,7 @@ class _AppwriteDialogState extends State<AppwriteDialog> {
                     child: TextField(
                       controller: _collection,
                       decoration: const InputDecoration(
-                        labelText: 'Collection id',
+                        labelText: 'Table id',
                       ),
                     ),
                   ),
@@ -197,44 +180,13 @@ class _AppwriteDialogState extends State<AppwriteDialog> {
               ),
               const SizedBox(height: 18),
               Text(
-                'Document fields',
-                style: Theme.of(context).textTheme.labelLarge?.copyWith(
-                      fontWeight: FontWeight.w700,
+                'The table columns (login, token, status, quota, resetAt, '
+                'claimedBy, claimedAt, lastRunAt, lastResult) are fixed; KM '
+                'reads and writes them by name.',
+                style: Theme.of(context).textTheme.bodySmall?.copyWith(
+                      color: scheme.onSurfaceVariant,
+                      height: 1.4,
                     ),
-              ),
-              const SizedBox(height: 8),
-              Row(
-                children: [
-                  Expanded(
-                    child: TextField(
-                      controller: _tokenField,
-                      style: const TextStyle(fontFamily: 'Consolas'),
-                      decoration: const InputDecoration(
-                        labelText: 'Token attribute',
-                      ),
-                    ),
-                  ),
-                  const SizedBox(width: 12),
-                  Expanded(
-                    child: TextField(
-                      controller: _loginField,
-                      style: const TextStyle(fontFamily: 'Consolas'),
-                      decoration: const InputDecoration(
-                        labelText: 'Login attribute',
-                      ),
-                    ),
-                  ),
-                  const SizedBox(width: 12),
-                  Expanded(
-                    child: TextField(
-                      controller: _noteField,
-                      style: const TextStyle(fontFamily: 'Consolas'),
-                      decoration: const InputDecoration(
-                        labelText: 'Note attribute',
-                      ),
-                    ),
-                  ),
-                ],
               ),
               if (_error != null) ...[
                 const SizedBox(height: 14),

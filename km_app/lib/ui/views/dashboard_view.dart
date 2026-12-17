@@ -9,6 +9,7 @@ import 'package:flutter/material.dart';
 import '../../controllers/app_controller.dart';
 import '../../core/clock.dart';
 import '../../core/format.dart';
+import '../../models/app_settings.dart';
 import '../../models/codespace_state.dart';
 import '../../models/round_row.dart';
 import '../../models/run_mode.dart';
@@ -61,6 +62,10 @@ class DashboardView extends StatelessWidget {
                 onStop: onStop,
                 eligibleCount: eligible.length,
               ),
+              if (app.settings.source == AccountSourceKind.appwrite) ...[
+                const SizedBox(height: 18),
+                _FleetPanel(app: app),
+              ],
               const SizedBox(height: 18),
               Wrap(
                 spacing: 12,
@@ -304,6 +309,97 @@ class _Hero extends StatelessWidget {
               text: run.summary!,
             ),
           ],
+        ],
+      ),
+    );
+  }
+}
+
+/// The state of the shared Appwrite table: how many accounts are free, busy,
+/// out of quota or parked, and when the next quota reset happens.
+class _FleetPanel extends StatelessWidget {
+  const _FleetPanel({required this.app});
+
+  final AppController app;
+
+  String _resetLabel() {
+    final dates = [
+      for (final row in app.accounts.fleet.outOfQuota)
+        if (row.resetAt != null) row.resetAt!,
+    ]..sort();
+    if (dates.isEmpty) {
+      return 'No account is waiting for a monthly reset.';
+    }
+    return 'The next monthly reset is ${formatDate(dates.first.toLocal())}; '
+        'those accounts stay free but unused until then.';
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final scheme = Theme.of(context).colorScheme;
+    final accounts = app.accounts;
+    final snapshot = accounts.fleet;
+    final config = app.settings.appwrite;
+
+    return Panel(
+      title: 'Shared fleet table',
+      subtitle: '${config.databaseId}/${config.collectionId} · this PC claims '
+          'as "${app.machineName}" · ${snapshot.total} row(s)',
+      trailing: OutlinedButton.icon(
+        onPressed: accounts.fetching ? null : () => app.fetchAppwrite(),
+        icon: accounts.fetching
+            ? const SizedBox(
+                width: 16,
+                height: 16,
+                child: CircularProgressIndicator(strokeWidth: 2),
+              )
+            : const Icon(Icons.refresh_rounded, size: 18),
+        label: const Text('Fetch'),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          if (snapshot.error != null) ...[
+            Text(
+              snapshot.error!,
+              style: TextStyle(color: scheme.error, height: 1.4),
+            ),
+            const SizedBox(height: 12),
+          ],
+          Wrap(
+            spacing: 10,
+            runSpacing: 8,
+            children: [
+              StatusChip(
+                label: '${snapshot.ready.length} free to claim',
+                tone: StatusTone.success,
+                icon: Icons.check_circle_outline_rounded,
+              ),
+              StatusChip(
+                label: '${snapshot.inUse.length} in use',
+                tone: StatusTone.info,
+                icon: Icons.lock_clock_outlined,
+              ),
+              StatusChip(
+                label: '${snapshot.outOfQuota.length} out of quota',
+                tone: StatusTone.warning,
+                icon: Icons.hourglass_bottom_rounded,
+              ),
+              StatusChip(
+                label: '${snapshot.suspended.length} suspended',
+                tone: StatusTone.danger,
+                icon: Icons.block_rounded,
+              ),
+            ],
+          ),
+          const SizedBox(height: 12),
+          Text(
+            _resetLabel(),
+            style: Theme.of(context).textTheme.bodySmall?.copyWith(
+                  color: scheme.onSurfaceVariant,
+                  height: 1.4,
+                ),
+          ),
         ],
       ),
     );

@@ -114,9 +114,10 @@ class DeployRunner {
     )) {
       done += 1;
       final account = accounts[event.index];
-      var result = const PipelineResult(ok: false);
+      var result = const PipelineResult(ok: false, error: 'the pass did not run');
       if (event.isError) {
         log('${account.label}: failed: ${event.error}');
+        result = PipelineResult(ok: false, error: '${event.error}');
       } else {
         result = event.value!;
       }
@@ -200,7 +201,7 @@ class DeployRunner {
           error.message,
           account: account.login,
         );
-        return const PipelineResult(ok: false);
+        return PipelineResult(ok: false, error: error.message, status: 402);
       } on CancelledException {
         rethrow;
       } on Object catch (error) {
@@ -212,7 +213,11 @@ class DeployRunner {
           await accountLog.sleep(config.retryDelay);
           continue;
         }
-        return const PipelineResult(ok: false);
+        return PipelineResult(
+          ok: false,
+          error: '$error',
+          status: error is ApiError ? error.status : 0,
+        );
       }
     }
   }

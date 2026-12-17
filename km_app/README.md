@@ -59,13 +59,56 @@ Both sources feed the same run:
   GUI already use. The file is found next to the repository marker
   (`cli/codespaces_cli.py`), the working directory, or the executable's
   parents; it can also be pinned in Settings.
-* **Appwrite** — tokens read over the Appwrite REST API
-  (`GET /databases/{db}/collections/{collection}/documents`) with a project id
-  and an API key that has `documents.read`. The endpoint, project, key,
-  database, collection and the attribute names are configured in
-  *Appwrite settings*; reading is paginated at 100 documents per request and
-  the mapping skips documents without a token. *Save to token file* merges the
-  fetched accounts into the shared JSON.
+* **Appwrite** — the shared fleet table. KM talks to the Appwrite TablesDB REST
+  API directly (`GET/POST/PATCH /tablesdb/{db}/tables/{table}/rows`) with a
+  project id and an API key that can read and write rows (`rows.read`,
+  `rows.write`). Every response carries
+  `X-Appwrite-Response-Format: 1.8.0`; without it this Appwrite build answers
+  the rows route with 404. The endpoint, project, key, database and table id are
+  configured in *Appwrite settings*; reading is paginated at 100 rows per
+  request and the mapping skips rows without a token.
+
+## The fleet table
+
+`github_accounts` is shared by every PC that runs KM. The columns the GitToken
+app owns (`login`, `token`, `userId`, `firstVerifiedAt`, `lastVerifiedAt`) are
+never touched; KM only writes the columns it added:
+
+| Column | Values | Meaning |
+| --- | --- | --- |
+| `status` | `active` / `inactive` / `suspend` | who may use the account |
+| `quota` | `yes` / `no` | whether the monthly Codespaces budget is left |
+| `resetAt` | datetime | when `quota` comes back (1st of next month) |
+| `claimedBy` | machine name | which PC is driving the account now |
+| `claimedAt` | datetime | when that claim was written |
+| `lastRunAt` | datetime | when the account last ran (oldest first) |
+| `lastResult` | text | the last outcome, e.g. `no quota until 2027-01-01` |
+
+The rules a run follows:
+
+1. Read the table and sort the usable rows oldest `lastRunAt` first.
+2. Skip `suspend`, skip `quota = no` until `resetAt` has passed, skip rows
+   another PC holds.
+3. Claim with a `PATCH` that writes `status = active`, `claimedBy` and
+   `claimedAt`, then read the row back; a lost race simply means another PC
+   won, so this one moves on to the next account.
+4. Run the claimed accounts (the parallel pool still applies), then give each
+   row back: `status = inactive`, `claimedBy` cleared, `quota = no` + `resetAt`
+   when GitHub said the budget is gone, `status = suspend` when the token is
+   dead.
+5. Re-write `claimedAt` every five minutes during a long run. A claim older
+   than the *stale claim* window (4 h by default, Settings → Fleet identity) is
+   treated as abandoned by a crashed PC and may be taken over.
+
+*Save to token file* copies the free, in-quota fleet accounts into the shared
+JSON so the CLI and the browser GUI see the same list; busy, suspended and
+out-of-quota rows are not copied.
+
+Each PC needs its own name in *Fleet identity* (empty means the Windows
+computer name). Two machines with the same name cannot tell their claims apart.
+
+The table starts empty. Tokens that only exist locally are added with *Add
+token*: the token is verified against GitHub first, then published as a new row.
 
 Tokens are never printed: every log line and label goes through
 `maskToken()`.
@@ -79,7 +122,8 @@ lib/
   models/        one class (or enum) per file: Account, Codespace, states,
                  PipelineConfig, RunProgress, AccountRoundRow, AppwriteConfig…
   services/      GitHubApi (CodespacesApi), SystemGhRunner, TLS trust,
-                 QuotaStore, TokenStore, AppwriteSource, Pipeline,
+                 QuotaStore, TokenStore, AppwriteSource (TablesDB rows),
+                 FleetLedger (claim/release/quota policy), Pipeline,
                  DeployRunner, RoundRunner, SettingsStore, gh locator
   controllers/   AppController (composition root), AccountsController,
                  RunController, LogsController — all ChangeNotifier

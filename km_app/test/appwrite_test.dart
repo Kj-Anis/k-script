@@ -1,9 +1,25 @@
-/// Appwrite: URL building, validation and the document-to-account mapping.
+/// Appwrite: URL building, validation and the row-to-account mapping.
 library;
+
+import 'dart:convert';
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:km_app/models/appwrite_config.dart';
+import 'package:km_app/models/fleet_row.dart';
+import 'package:km_app/models/fleet_status.dart';
 import 'package:km_app/services/appwrite_source.dart';
+
+/// The `queries[]` values of a built path, decoded back to objects.
+List<Map<String, dynamic>> queriesOf(String path) {
+  final query = path.split('?').last;
+  return [
+    for (final pair in query.split('&'))
+      if (pair.isNotEmpty)
+        Map<String, dynamic>.from(
+          jsonDecode(Uri.decodeComponent(pair.split('=').last)) as Map,
+        ),
+  ];
+}
 
 void main() {
   const config = AppwriteConfig(
@@ -11,7 +27,7 @@ void main() {
     projectId: 'proj',
     apiKey: 'standard_key',
     databaseId: 'main',
-    collectionId: 'tokens',
+    collectionId: 'github_accounts',
     pageSize: 50,
   );
 
@@ -28,12 +44,45 @@ void main() {
       );
     });
 
-    test('builds a paginated documents path', () {
-      final path = config.documentsPath(offset: 100);
-      expect(path, contains('/databases/main/collections/tokens/documents'));
-      expect(path, contains('limit(50)'));
-      expect(path, contains('offset(100)'));
-      expect(path, contains('orderAsc'));
+    test('builds a TablesDB rows path, not the legacy documents path', () {
+      final path = config.rowsPath(offset: 100, status: 'inactive');
+      expect(path, startsWith('/tablesdb/main/tables/github_accounts/rows?'));
+      expect(path, isNot(contains('/collections/')));
+      expect(path, isNot(contains('/documents')));
+
+      final queries = queriesOf(path);
+      expect(queries[0], {
+        'method': 'limit',
+        'values': [50],
+      });
+      expect(queries[1], {
+        'method': 'offset',
+        'values': [100],
+      });
+      expect(queries[2], {
+        'method': 'equal',
+        'attribute': 'status',
+        'values': ['inactive'],
+      });
+      // The server ignores the legacy `limit(...)` string form; make sure the
+      // path never falls back to it.
+      expect(path, isNot(contains('limit(')));
+    });
+
+    test('clamps the page size to what Appwrite accepts', () {
+      final path = config.copyWith(pageSize: 500).rowsPath();
+      expect(queriesOf(path).first['values'], [100]);
+    });
+
+    test('builds a single row path', () {
+      expect(
+        config.rowPath('mapi299'),
+        '/tablesdb/main/tables/github_accounts/rows/mapi299',
+      );
+      expect(
+        config.copyWith(collectionId: 'a b').rowPath('x/y'),
+        '/tablesdb/main/tables/a%20b/rows/x%2Fy',
+      );
     });
 
     test('validate names the first missing field', () {
@@ -55,80 +104,135 @@ void main() {
       expect(restored.projectId, 'proj');
       expect(restored.apiKey, 'standard_key');
       expect(restored.pageSize, 50);
-      expect(restored.collectionId, 'tokens');
+      expect(restored.collectionId, 'github_accounts');
     });
   });
 
-  group('documents', () {
-    test('maps a document with the default fields', () {
-      final account = AppwriteSource.mapDocument(config, {
-        '\$id': 'doc1',
-        'token': 'ghp_abc',
+  group('rows', () {
+    test('maps every fleet column', () {
+      final row = FleetRow.fromJson({
+        '\$id': 'mapi299',
         'login': 'mapi299',
-        'note': 'from appwrite',
-      });
-
-      expect(account, isNotNull);
-      expect(account!.key, 'mapi299');
-      expect(account.login, 'mapi299');
-      expect(account.token, 'ghp_abc');
-      expect(account.note, 'from appwrite');
-    });
-
-    test('falls back to the document id when there is no login', () {
-      final account = AppwriteSource.mapDocument(config, {
-        '\$id': 'doc1',
         'token': 'ghp_abc',
-      });
-      expect(account!.key, 'doc1');
-      expect(account.login, isEmpty);
-    });
-
-    test('custom attribute names are honoured', () {
-      final custom = config.copyWith(
-        tokenField: 'secret',
-        loginField: 'username',
-        noteField: 'comment',
-      );
-      final account = AppwriteSource.mapDocument(custom, {
-        '\$id': 'doc1',
-        'secret': 'ghp_abc',
-        'username': 'someone',
-        'comment': 'hello',
+        'status': 'active',
+        'quota': 'no',
+        'resetAt': '2027-01-01T00:00:00.000+00:00',
+        'claimedBy': 'DESKTOP-1',
+        'claimedAt': '2026-12-18T04:00:00.000+00:00',
+        'lastRunAt': '2026-12-17T22:00:00.000+00:00',
+        'lastResult': 'done',
       });
 
-      expect(account!.token, 'ghp_abc');
-      expect(account.login, 'someone');
-      expect(account.note, 'hello');
+      expect(row.id, 'mapi299');
+      expect(row.login, 'mapi299');
+      expect(row.token, 'ghp_abc');
+      expect(row.status, FleetStatus.active);
+      expect(row.quotaAvailable, isFalse);
+      expect(row.resetAt, DateTime.utc(2027, 1, 1));
+      expect(row.claimedBy, 'DESKTOP-1');
+      expect(row.claimedAt, DateTime.utc(2026, 12, 18, 4));
+      expect(row.lastRunAt, DateTime.utc(2026, 12, 17, 22));
+      expect(row.lastResult, 'done');
     });
 
-    test('a document without a token is skipped with a warning', () {
+    test('defaults to free and in quota', () {
+      final row = FleetRow.fromJson({'\$id': 'a', 'token': 't'});
+      expect(row.status, FleetStatus.inactive);
+      expect(row.quotaAvailable, isTrue);
+      expect(row.claimedBy, isEmpty);
+      expect(row.resetAt, isNull);
+    });
+
+    test('an unknown status counts as free, never as parked', () {
+      expect(FleetStatus.parse('weird'), FleetStatus.inactive);
+      expect(FleetStatus.parse('ACTIVE'), FleetStatus.active);
+      expect(FleetStatus.parse('suspend'), FleetStatus.suspended);
+    });
+
+    test('a row without a token is skipped with a warning', () {
       final warnings = <String>[];
-      final account = AppwriteSource.mapDocument(
-        config,
-        {'\$id': 'doc9', 'login': 'someone'},
-        warnings,
-      );
+      final row = AppwriteSource.mapRow({
+        '\$id': 'mapi9',
+        'login': 'mapi9',
+      }, warnings);
 
-      expect(account, isNull);
-      expect(warnings.single, contains('has no "token" value'));
+      expect(row, isNull);
+      expect(warnings.single, contains('has no token'));
     });
 
-    test('parsePage keeps total and skips non-object documents', () {
+    test('toAccount falls back to the row id as the key', () {
+      const row = FleetRow(id: 'row1', login: '', token: 'ghp_abc');
+      final account = row.toAccount();
+      expect(account.key, 'row1');
+      expect(account.token, 'ghp_abc');
+    });
+
+    test('parsePage reads rows, keeps total and skips junk', () {
       final page = AppwriteSource.parsePage(
-        '{"total": 3, "documents": ['
+        '{"total": 3, "rows": ['
         '{"\$id": "a", "token": "t1"},'
         '"junk",'
         '{"\$id": "b", "token": "t2"}]}',
       );
 
       expect(page.total, 3);
-      expect(page.documents, hasLength(2));
-      expect(page.documents[1]['\$id'], 'b');
-      expect(
-        () => AppwriteSource.parsePage('[]'),
-        throwsFormatException,
+      expect(page.rows, hasLength(2));
+      expect(page.rows[1].id, 'b');
+      expect(() => AppwriteSource.parsePage('[]'), throwsFormatException);
+    });
+
+    test('claim and release payloads match the table columns', () {
+      const row = FleetRow(id: 'a', login: 'mapi1', token: 't');
+      final now = DateTime.utc(2026, 12, 18, 6);
+
+      expect(row.claimPayload('DESKTOP-1', now), {
+        'status': 'active',
+        'claimedBy': 'DESKTOP-1',
+        'claimedAt': '2026-12-18T06:00:00.000+00:00',
+        'lastRunAt': '2026-12-18T06:00:00.000+00:00',
+      });
+
+      final released = row.releasePayload(
+        now: now,
+        status: FleetStatus.inactive,
+        quotaAvailable: false,
+        resetAt: DateTime.utc(2027, 1, 1),
+        result: 'no quota',
       );
+      expect(released['status'], 'inactive');
+      expect(released['quota'], 'no');
+      expect(released['resetAt'], '2027-01-01T00:00:00.000+00:00');
+      expect(released['claimedBy'], '');
+      expect(released['claimedAt'], isNull);
+    });
+
+    test('create fills the columns the table requires', () {
+      const row = FleetRow(id: '', login: 'mapi1', token: 't');
+      final data = row.createPayload(DateTime.utc(2026, 12, 18));
+      expect(data['login'], 'mapi1');
+      expect(data['userId'], 'mapi1');
+      expect(data['status'], 'inactive');
+      expect(data['quota'], 'yes');
+      expect(data['firstVerifiedAt'], isNotNull);
+      expect(data['lastVerifiedAt'], isNotNull);
+    });
+
+    test('a claim older than the window is stale', () {
+      final now = DateTime.utc(2026, 12, 18, 12);
+      final stale = FleetRow(
+        id: 'a',
+        login: 'mapi1',
+        token: 't',
+        status: FleetStatus.active,
+        claimedBy: 'gone',
+        claimedAt: now.subtract(const Duration(hours: 5)),
+      );
+      final fresh = stale.copyWith(
+        claimedAt: now.subtract(const Duration(hours: 1)),
+      );
+
+      expect(stale.isStale(now, const Duration(hours: 4)), isTrue);
+      expect(fresh.isStale(now, const Duration(hours: 4)), isFalse);
     });
   });
 }

@@ -42,6 +42,8 @@ class _SettingsViewState extends State<SettingsView> {
     'stateDir',
     'ghPath',
     'caBundle',
+    'machineName',
+    'fleetStaleHours',
     'repo',
     'codespaceName',
     'machine',
@@ -85,6 +87,8 @@ class _SettingsViewState extends State<SettingsView> {
       'stateDir': _initial.stateDir ?? '',
       'ghPath': _initial.ghPath ?? '',
       'caBundle': _initial.caBundle ?? '',
+      'machineName': _initial.machineName,
+      'fleetStaleHours': '${_initial.fleetStaleHours}',
       'repo': config.repo,
       'codespaceName': config.codespaceName ?? '',
       'machine': config.machine ?? '',
@@ -195,6 +199,8 @@ class _SettingsViewState extends State<SettingsView> {
         insecure: _insecure,
         theme: _theme,
         source: _source,
+        machineName: _text('machineName'),
+        fleetStaleHours: _int('fleetStaleHours', 4).clamp(1, 72),
         config: config,
       ),
     );
@@ -239,6 +245,8 @@ class _SettingsViewState extends State<SettingsView> {
     });
     // Recreate the controllers from the restored values.
     final config = app.settings.config;
+    _fields['machineName']!.text = app.settings.machineName;
+    _fields['fleetStaleHours']!.text = '${app.settings.fleetStaleHours}';
     _fields['repo']!.text = config.repo;
     _fields['codespaceName']!.text = config.codespaceName ?? '';
     _fields['machine']!.text = config.machine ?? '';
@@ -427,6 +435,34 @@ class _SettingsViewState extends State<SettingsView> {
                     label: const Text('Appwrite connection'),
                   ),
                 ),
+              ],
+            ),
+          ),
+          const SizedBox(height: 18),
+          Panel(
+            title: 'Fleet identity',
+            subtitle:
+                'Every PC that runs KM needs its own name. It is written into '
+                'claimedBy, so the other PCs can see which account is busy and '
+                'take over a claim only when it goes stale.',
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                _row([
+                  _field(
+                    'machineName',
+                    'This PC',
+                    hint: app.machineName,
+                    helper: 'Empty: the Windows computer name',
+                  ),
+                  _field(
+                    'fleetStaleHours',
+                    'Stale claim (hours)',
+                    digits: true,
+                    hint: '4',
+                    helper: 'A claim older than this may be taken over',
+                  ),
+                ]),
               ],
             ),
           ),

@@ -61,13 +61,7 @@ class _AppShellState extends State<AppShell> {
   }
 
   Future<void> _start(AppController app) async {
-    final accounts = app.accounts.eligible;
-    final error = await app.run.start(
-      mode: _mode,
-      accounts: accounts,
-      config: app.settings.config,
-      ghPath: app.resolvedGhPath,
-    );
+    final error = await app.startRun(_mode);
     if (error != null && mounted) {
       final scheme = Theme.of(context).colorScheme;
       ScaffoldMessenger.of(context).showSnackBar(SnackBar(

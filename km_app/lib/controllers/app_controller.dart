@@ -3,18 +3,25 @@
 /// rebuild the account table.
 library;
 
+import 'dart:async';
 import 'dart:io';
 
 import 'package:flutter/foundation.dart';
 
 import '../core/clock.dart';
+import '../core/format.dart';
 import '../core/paths.dart';
 import '../models/account.dart';
 import '../models/app_settings.dart';
 import '../models/appwrite_config.dart';
+import '../models/fleet_acquisition.dart';
+import '../models/fleet_claim.dart';
+import '../models/fleet_outcome.dart';
 import '../models/pipeline_config.dart';
+import '../models/run_mode.dart';
 import '../models/token_check.dart';
 import '../services/appwrite_source.dart';
+import '../services/fleet_ledger.dart';
 import '../services/gh_locator.dart';
 import '../services/github_api.dart';
 import '../services/quota_store.dart';
@@ -39,6 +46,7 @@ class AppController extends ChangeNotifier {
   late TokenStore tokenStore;
   late QuotaStore quota;
   late AppwriteSource appwrite;
+  late FleetLedger fleet;
   late HttpWebProbe probe;
   late AccountsController accounts;
   late RunController run;
@@ -48,6 +56,22 @@ class AppController extends ChangeNotifier {
   String resolvedTokenFile = '';
   String resolvedStateDir = '';
   String? resolvedGhPath;
+
+  Timer? _heartbeat;
+
+  /// The name written into `claimedBy`: the host name unless the user typed
+  /// one in Settings. Every PC that runs KM needs a different value.
+  String get machineName {
+    final configured = settings.machineName.trim();
+    if (configured.isNotEmpty) {
+      return configured;
+    }
+    final host = Platform.localHostname.trim();
+    if (host.isEmpty) {
+      return 'km-pc';
+    }
+    return host.length <= 48 ? host : host.substring(0, 48);
+  }
 
   Future<void> initialize() async {
     try {
@@ -67,6 +91,11 @@ class AppController extends ChangeNotifier {
       if (quota.loadError != null) {
         logs.warning(quota.loadError!);
       }
+      if (settings.source == AccountSourceKind.appwrite &&
+          settings.appwrite.isConfigured) {
+        logs.info('fleet: reading the Appwrite table as $machineName ...');
+        await accounts.fetchAppwrite(settings.appwrite);
+      }
     } on Object catch (error) {
       startupError = '$error';
     } finally {
@@ -77,7 +106,8 @@ class AppController extends ChangeNotifier {
 
   void _resolvePaths() {
     resolvedStateDir = settings.stateDir ?? AppPaths.findStateDir();
-    resolvedTokenFile = settings.tokenFile ??
+    resolvedTokenFile =
+        settings.tokenFile ??
         AppPaths.findTokenFile() ??
         joinPath(resolvedStateDir, 'codespaces-tokens.json');
   }
@@ -92,29 +122,50 @@ class AppController extends ChangeNotifier {
     tokenStore = TokenStore(file: File(resolvedTokenFile), clock: clock);
     quota = QuotaStore.inDirectory(resolvedStateDir, clock);
     appwrite = AppwriteSource(tls: tls);
+    fleet = FleetLedger(
+      source: appwrite,
+      clock: clock,
+      log: logs.add,
+      machine: machineName,
+      staleAfter: Duration(hours: settings.fleetStaleHours),
+    );
     accounts = AccountsController(
       api: api,
       tokenStore: tokenStore,
-      appwrite: appwrite,
+      ledger: fleet,
       quota: quota,
       logs: logs,
     )..setSource(settings.source);
-    run = RunController(
-      api: api,
-      probe: probe,
-      quota: quota,
-      logs: logs,
-      clock: clock,
-    );
+    run =
+        RunController(
+            api: api,
+            probe: probe,
+            quota: quota,
+            logs: logs,
+            clock: clock,
+          )
+          ..fleet = fleet
+          ..fleetConfig = () => settings.appwrite;
     resolvedGhPath = GhLocator.locate(explicit: settings.ghPath);
   }
 
   Future<void> applySettings(AppSettings next) async {
-    final pathsChanged = next.tokenFile != settings.tokenFile ||
+    final pathsChanged =
+        next.tokenFile != settings.tokenFile ||
         next.stateDir != settings.stateDir;
-    final tlsChanged = next.insecure != settings.insecure ||
+    final tlsChanged =
+        next.insecure != settings.insecure ||
         next.caBundle != settings.caBundle;
     final ghChanged = next.ghPath != settings.ghPath;
+    final appwriteChanged =
+        next.appwrite.endpoint != settings.appwrite.endpoint ||
+        next.appwrite.projectId != settings.appwrite.projectId ||
+        next.appwrite.apiKey != settings.appwrite.apiKey ||
+        next.appwrite.databaseId != settings.appwrite.databaseId ||
+        next.appwrite.collectionId != settings.appwrite.collectionId;
+    final sourceChanged = next.source != settings.source;
+    final machineChanged = next.machineName != settings.machineName;
+    final staleChanged = next.fleetStaleHours != settings.fleetStaleHours;
 
     settings = next;
     await settingsStore.save(next);
@@ -130,6 +181,22 @@ class AppController extends ChangeNotifier {
         resolvedGhPath = GhLocator.locate(explicit: next.ghPath);
       }
     }
+    if (machineChanged || staleChanged) {
+      // The ledger is shared with the running controller, so the new identity
+      // and window apply to the next claim without a restart.
+      fleet
+        ..machine = machineName
+        ..staleAfter = Duration(hours: next.fleetStaleHours);
+      logs.info(
+        'fleet: this PC claims as "$machineName"; a claim older than '
+        '${next.fleetStaleHours} h may be taken over.',
+      );
+    }
+    if ((sourceChanged || appwriteChanged) &&
+        next.source == AccountSourceKind.appwrite &&
+        next.appwrite.isConfigured) {
+      unawaited(accounts.fetchAppwrite(next.appwrite));
+    }
     notifyListeners();
   }
 
@@ -140,16 +207,22 @@ class AppController extends ChangeNotifier {
       applySettings(settings.copyWith(config: config));
 
   Future<void> setAccountLimit(int limit) => applySettings(
-        settings.copyWith(
-          config: settings.config.copyWith(accountLimit: limit.clamp(0, 9999)),
-        ),
-      );
+    settings.copyWith(
+      config: settings.config.copyWith(accountLimit: limit.clamp(0, 9999)),
+    ),
+  );
 
   Future<void> setSource(AccountSourceKind source) =>
       applySettings(settings.copyWith(source: source));
 
   Future<void> setAppwrite(AppwriteConfig config) =>
       applySettings(settings.copyWith(appwrite: config));
+
+  Future<void> setMachineName(String name) =>
+      applySettings(settings.copyWith(machineName: name.trim()));
+
+  Future<void> setFleetStaleHours(int hours) =>
+      applySettings(settings.copyWith(fleetStaleHours: hours.clamp(1, 72)));
 
   Future<void> refreshAccounts() async {
     await quota.load();
@@ -160,10 +233,127 @@ class AppController extends ChangeNotifier {
 
   Future<void> fetchAppwrite() => accounts.fetchAppwrite(settings.appwrite);
 
-  Future<TokenCheck> addToken(String token, {String note = 'manual'}) =>
-      accounts.addToken(token, note: note);
+  /// The Run button. With the Appwrite source this first claims free rows from
+  /// the shared table, so two PCs never work on the same account.
+  Future<String?> startRun(RunMode mode) async {
+    if (run.isRunning) {
+      return 'a run is already in progress.';
+    }
+    var selected = accounts.eligible;
+    var claims = <FleetClaim>[];
 
-  Future<bool> removeAccount(Account account) => accounts.removeAccount(account);
+    if (settings.source == AccountSourceKind.appwrite) {
+      if (!settings.appwrite.isConfigured) {
+        return 'the Appwrite connection is not configured yet.';
+      }
+      final limit = settings.config.accountLimit > 0
+          ? settings.config.accountLimit
+          : 100;
+      FleetAcquisition acquired;
+      try {
+        acquired = await fleet.acquire(settings.appwrite, limit: limit);
+      } on Object catch (error) {
+        return 'could not claim accounts in the Appwrite table: $error';
+      }
+      for (final warning in acquired.warnings) {
+        logs.warning('fleet: $warning');
+      }
+      if (acquired.isEmpty) {
+        final snapshot = accounts.fleet;
+        return 'no free account with quota is left in the fleet table '
+            '(${plural(snapshot.inUse.length, 'account')} in use, '
+            '${snapshot.outOfQuota.length} out of quota, '
+            '${snapshot.suspended.length} suspended).';
+      }
+      claims = acquired.claims;
+      selected = [for (final claim in claims) claim.account];
+      final extras = <String>[
+        if (acquired.outOfQuota > 0) '${acquired.outOfQuota} out of quota',
+        if (acquired.takenByOthers > 0)
+          '${acquired.takenByOthers} in use elsewhere',
+      ];
+      logs.success(
+        'fleet: claimed ${plural(claims.length, 'account')} as '
+        '$machineName${extras.isEmpty ? '' : ' (${extras.join(', ')})'}.',
+      );
+      unawaited(fetchAppwrite());
+    }
+
+    if (selected.isEmpty) {
+      return 'there are no accounts to run.';
+    }
+    final error = await run.start(
+      mode: mode,
+      accounts: selected,
+      config: settings.config,
+      ghPath: resolvedGhPath,
+      fleetClaims: claims,
+    );
+    if (error != null) {
+      // The run never started, so nothing owns the claims: give them back now
+      // instead of leaving them active until they go stale.
+      if (claims.isNotEmpty) {
+        await fleet.releaseAll(
+          settings.appwrite,
+          claims,
+          FleetOutcome.stopped,
+          detail: error,
+        );
+        unawaited(fetchAppwrite());
+      }
+      return error;
+    }
+    if (claims.isNotEmpty) {
+      _watchFleet();
+    }
+    return error;
+  }
+
+  /// Keep the claims fresh during a long run so another PC does not treat this
+  /// one as crashed while it is still working.
+  void _watchFleet() {
+    _heartbeat?.cancel();
+    _heartbeat = Timer.periodic(const Duration(minutes: 5), (_) {
+      if (!run.isRunning) {
+        _heartbeat?.cancel();
+        _heartbeat = null;
+        return;
+      }
+      unawaited(run.heartbeatFleet());
+    });
+    unawaited(
+      run.finished.whenComplete(() {
+        _heartbeat?.cancel();
+        _heartbeat = null;
+      }),
+    );
+  }
+
+  Future<TokenCheck> addToken(String token, {String note = 'manual'}) async {
+    final check = await accounts.addToken(token, note: note);
+    if (check.ok &&
+        settings.source == AccountSourceKind.appwrite &&
+        settings.appwrite.isConfigured) {
+      final account = Account(
+        key: check.login.isEmpty ? token : check.login,
+        token: token,
+        login: check.login,
+        source: AccountSource.appwrite,
+      );
+      try {
+        await fleet.publish(settings.appwrite, account);
+        await fetchAppwrite();
+      } on Object catch (error) {
+        logs.error(
+          'could not add ${check.login} to the Appwrite table: $error',
+        );
+      }
+    }
+    return check;
+  }
+
+  Future<bool> removeAccount(Account account) =>
+      accounts.removeAccount(account);
 
   Future<TlsProbeResult> probeTls() => tls.probe();
 

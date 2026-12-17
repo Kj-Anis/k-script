@@ -14,8 +14,11 @@ import '../core/format.dart';
 import '../core/runtime.dart';
 import '../core/sleeper.dart';
 import '../models/account.dart';
+import '../models/appwrite_config.dart';
 import '../models/codespace.dart';
 import '../models/codespace_state.dart';
+import '../models/fleet_claim.dart';
+import '../models/fleet_outcome.dart';
 import '../models/pipeline_config.dart';
 import '../models/pipeline_result.dart';
 import '../models/round_row.dart';
@@ -25,6 +28,7 @@ import '../models/run_status.dart';
 import '../models/scheduled_check.dart';
 import '../services/codespace_api.dart';
 import '../services/deploy_runner.dart';
+import '../services/fleet_ledger.dart';
 import '../services/gh_runner.dart';
 import '../services/quota_store.dart';
 import '../services/round_runner.dart';
@@ -45,6 +49,18 @@ class RunController extends ChangeNotifier {
   final QuotaStore quota;
   final LogsController logs;
   final InternetClock clock;
+
+  /// Set by the composition root when the account source is Appwrite. Null
+  /// keeps the plain token-file behaviour (no shared-state writes).
+  FleetLedger? fleet;
+
+  /// Read late so a settings change applies to the next run.
+  AppwriteConfig? Function()? fleetConfig;
+
+  final Map<String, FleetClaim> _claims = <String, FleetClaim>{};
+  final Set<String> _released = <String>{};
+  final Set<String> _suspended = <String>{};
+  Completer<void>? _finished;
 
   RunStatus _status = RunStatus.idle;
   RunMode _mode = RunMode.deploy;
@@ -73,6 +89,10 @@ class RunController extends ChangeNotifier {
 
   bool get isRunning => _active;
 
+  /// Completes when the background run has finished and the last fleet row was
+  /// released.
+  Future<void> get finished => _finished?.future ?? Future<void>.value();
+
   double get elapsedFraction => _progress.fraction;
 
   /// Validate, claim the run and start it in the background.
@@ -84,6 +104,7 @@ class RunController extends ChangeNotifier {
     required List<Account> accounts,
     required PipelineConfig config,
     required String? ghPath,
+    List<FleetClaim> fleetClaims = const [],
   }) async {
     if (_active) {
       return 'a run is already in progress.';
@@ -106,6 +127,12 @@ class RunController extends ChangeNotifier {
     _summary = null;
     _rows.clear();
     _codespaces.clear();
+    _claims
+      ..clear()
+      ..addEntries(fleetClaims.map((claim) => MapEntry(claim.key, claim)));
+    _released.clear();
+    _suspended.clear();
+    _finished = Completer<void>();
     _progress = RunProgress(
       total: accounts.length,
       phase: 'starting',
@@ -185,14 +212,90 @@ class RunController extends ChangeNotifier {
       _error = '$error';
       logs.error('the run failed: $error');
     } finally {
+      try {
+        await _releaseRemaining();
+      } on Object catch (error) {
+        logs.error('could not give the shared accounts back: $error');
+      }
       _active = false;
       _cancel = null;
       _progress = _progress.copyWith(
         phase: 'finished',
         finishedAt: clock.nowUtc(),
       );
+      _finished?.complete();
+      _finished = null;
       notifyListeners();
     }
+  }
+
+  /// Re-assert the claims of the accounts this run still holds, and report any
+  /// that another KM instance has taken over.
+  Future<void> heartbeatFleet() async {
+    final ledger = fleet;
+    final config = fleetConfig?.call();
+    if (ledger == null || config == null) {
+      return;
+    }
+    final held = [
+      for (final claim in _claims.values)
+        if (!_released.contains(claim.id)) claim,
+    ];
+    if (held.isEmpty) {
+      return;
+    }
+    final lost = await ledger.heartbeat(config, held);
+    for (final key in lost) {
+      logs.warning('fleet: $key was claimed by another KM instance.');
+    }
+  }
+
+  /// Release every claim this run still holds. Accounts that ran out of quota
+  /// or lost their token were already written back when that happened, so they
+  /// are skipped through [_released].
+  Future<void> _releaseRemaining() async {
+    final ledger = fleet;
+    final config = fleetConfig?.call();
+    final pending = [
+      for (final claim in _claims.values)
+        if (!_released.contains(claim.id)) claim,
+    ];
+    if (ledger == null || config == null) {
+      _claims.clear();
+      return;
+    }
+    final outcome = _status == RunStatus.stopped || _status == RunStatus.stopping
+        ? FleetOutcome.stopped
+        : FleetOutcome.done;
+    for (final claim in pending) {
+      _released.add(claim.id);
+      await ledger.release(
+        config,
+        claim,
+        outcome,
+        detail: outcome == FleetOutcome.done ? '' : (_summary ?? ''),
+      );
+    }
+    _claims.clear();
+  }
+
+  /// Write one account's fate back to the shared table straight away, so
+  /// another PC can pick it up while this run is still working on the rest.
+  void _reportClaim(
+    Account account,
+    FleetOutcome outcome, {
+    String detail = '',
+  }) {
+    final claim = _claims[account.key];
+    final ledger = fleet;
+    final config = fleetConfig?.call();
+    if (claim == null || ledger == null || config == null) {
+      return;
+    }
+    if (!_released.add(claim.id)) {
+      return;
+    }
+    unawaited(ledger.release(config, claim, outcome, detail: detail));
   }
 
   Future<void> _syncInternetTime(RunRuntime runtime) async {
@@ -266,7 +369,9 @@ class RunController extends ChangeNotifier {
 
       final passAccounts = [
         for (final account in selected)
-          if (quota.accountBlocked(account).isEmpty) account,
+          if (quota.accountBlocked(account).isEmpty &&
+              !_suspended.contains(account.key))
+            account,
       ];
       if (passAccounts.isEmpty) {
         logs.warning('every selected account is out of quota; the round ends.');
@@ -408,10 +513,16 @@ class RunController extends ChangeNotifier {
           milliseconds: (config.stopDelayMinutes * 60000).round(),
         ));
       }
+    } else if (result.suspended) {
+      _suspended.add(account.key);
+      row.quota = 'suspended';
+      row.failures += 1;
+      _reportClaim(account, FleetOutcome.suspended, detail: result.error);
     } else {
       final until = quota.accountBlocked(account);
       if (until.isNotEmpty) {
         row.quota = 'used up';
+        _reportClaim(account, FleetOutcome.quota, detail: 'until $until');
       } else {
         row.failures += 1;
       }
