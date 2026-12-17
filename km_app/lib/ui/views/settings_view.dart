@@ -121,8 +121,7 @@ class _SettingsViewState extends State<SettingsView> {
 
   String _text(String key) => _fields[key]!.text.trim();
 
-  int _int(String key, int fallback) =>
-      int.tryParse(_text(key)) ?? fallback;
+  int _int(String key, int fallback) => int.tryParse(_text(key)) ?? fallback;
 
   double _double(String key, double fallback) =>
       double.tryParse(_text(key).replaceAll(',', '.')) ?? fallback;
@@ -143,10 +142,13 @@ class _SettingsViewState extends State<SettingsView> {
     final base = _initial.config;
     return base.copyWith(
       repo: _text('repo'),
-      codespaceName: _text('codespaceName').isEmpty ? null : _text('codespaceName'),
+      codespaceName: _text('codespaceName').isEmpty
+          ? null
+          : _text('codespaceName'),
       machine: _text('machine').isEmpty ? null : _text('machine'),
-      idleTimeoutMinutes:
-          _text('idleTimeout').isEmpty ? null : _int('idleTimeout', 0),
+      idleTimeoutMinutes: _text('idleTimeout').isEmpty
+          ? null
+          : _int('idleTimeout', 0),
       port: _int('port', base.port),
       startTimeout: Duration(seconds: _int('startTimeout', 600)),
       portTimeout: Duration(seconds: _int('portTimeout', 900)),
@@ -184,23 +186,24 @@ class _SettingsViewState extends State<SettingsView> {
       _saving = true;
       _error = null;
     });
-    await app.applySettings(_initial.copyWith(
-      tokenFile: _text('tokenFile').isEmpty ? null : _text('tokenFile'),
-      stateDir: _text('stateDir').isEmpty ? null : _text('stateDir'),
-      ghPath: _text('ghPath').isEmpty ? null : _text('ghPath'),
-      caBundle: _text('caBundle').isEmpty ? null : _text('caBundle'),
-      insecure: _insecure,
-      theme: _theme,
-      source: _source,
-      config: config,
-    ));
+    await app.applySettings(
+      _initial.copyWith(
+        tokenFile: _text('tokenFile').isEmpty ? null : _text('tokenFile'),
+        stateDir: _text('stateDir').isEmpty ? null : _text('stateDir'),
+        ghPath: _text('ghPath').isEmpty ? null : _text('ghPath'),
+        caBundle: _text('caBundle').isEmpty ? null : _text('caBundle'),
+        insecure: _insecure,
+        theme: _theme,
+        source: _source,
+        config: config,
+      ),
+    );
     if (!mounted) {
       return;
     }
     setState(() => _saving = false);
-    ScaffoldMessenger.of(context).showSnackBar(
-      const SnackBar(content: Text('Settings saved.')),
-    );
+    ScaffoldMessenger.of(context)
+        .showSnackBar(const SnackBar(content: Text('Settings saved.')));
   }
 
   Future<void> _reset(AppController app) async {
@@ -364,21 +367,33 @@ class _SettingsViewState extends State<SettingsView> {
                 ]),
                 const SizedBox(height: 12),
                 _row([
-                  _field('tokenFile', 'Token file',
-                      hint: app.tokenStore.file.path,
-                      helper: 'Empty means: discover it next to the app'),
-                  _field('stateDir', 'State folder',
-                      hint: app.resolvedStateDir,
-                      helper: 'Holds the quota journal and the log'),
+                  _field(
+                    'tokenFile',
+                    'Token file',
+                    hint: app.tokenStore.file.path,
+                    helper: 'Empty means: discover it next to the app',
+                  ),
+                  _field(
+                    'stateDir',
+                    'State folder',
+                    hint: app.resolvedStateDir,
+                    helper: 'Holds the quota journal and the log',
+                  ),
                 ]),
                 const SizedBox(height: 12),
                 _row([
-                  _field('ghPath', 'gh executable',
-                      hint: app.resolvedGhPath ?? 'not found',
-                      helper: 'Needed for ssh and forwarded ports'),
-                  _field('caBundle', 'CA bundle (PEM)',
-                      hint: 'empty: Windows store',
-                      helper: 'Only for a trimmed root store'),
+                  _field(
+                    'ghPath',
+                    'gh executable',
+                    hint: app.resolvedGhPath ?? 'not found',
+                    helper: 'Needed for ssh and forwarded ports',
+                  ),
+                  _field(
+                    'caBundle',
+                    'CA bundle (PEM)',
+                    hint: 'empty: Windows store',
+                    helper: 'Only for a trimmed root store',
+                  ),
                 ]),
                 const SizedBox(height: 10),
                 SwitchListTile(
@@ -418,21 +433,29 @@ class _SettingsViewState extends State<SettingsView> {
           const SizedBox(height: 18),
           Panel(
             title: 'Pipeline',
-            subtitle: 'The codespace, the webtop container and the deploy '
+            subtitle:
+                'The codespace, the webtop container and the deploy '
                 'command. Empty values fall back to the CLI defaults.',
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.stretch,
               children: [
                 _row([
                   _field('repo', 'Repository', hint: 'owner/name'),
-                  _field('codespaceName', 'Codespace name',
-                      hint: 'empty: pick by repository'),
+                  _field(
+                    'codespaceName',
+                    'Codespace name',
+                    hint: 'empty: pick by repository',
+                  ),
                   _field('machine', 'Machine', hint: 'empty: GitHub default'),
                 ]),
                 const SizedBox(height: 12),
                 _row([
-                  _field('idleTimeout', 'Idle timeout (min)',
-                      digits: true, hint: 'empty: default'),
+                  _field(
+                    'idleTimeout',
+                    'Idle timeout (min)',
+                    digits: true,
+                    hint: 'empty: default',
+                  ),
                   _field('port', 'Webtop port', digits: true),
                   _field('startTimeout', 'Start timeout (s)', digits: true),
                   _field('portTimeout', 'Port timeout (s)', digits: true),
@@ -440,8 +463,7 @@ class _SettingsViewState extends State<SettingsView> {
                 ]),
                 const SizedBox(height: 12),
                 _row([
-                  _field('clone', 'Clone repository',
-                      hint: 'empty: no clone'),
+                  _field('clone', 'Clone repository', hint: 'empty: no clone'),
                   _field('worker', 'Worker'),
                 ]),
                 const SizedBox(height: 12),
@@ -468,8 +490,11 @@ class _SettingsViewState extends State<SettingsView> {
                 ),
                 const SizedBox(height: 4),
                 _switches([
-                  ('Require the forwarded port', _requirePort,
-                      (v) => _requirePort = v),
+                  (
+                    'Require the forwarded port',
+                    _requirePort,
+                    (v) => _requirePort = v,
+                  ),
                   ('Never create a codespace', _noCreate, (v) => _noCreate = v),
                   ('Skip the deploy', _skipDeploy, (v) => _skipDeploy = v),
                   ('Debug logging', _debug, (v) => _debug = v),
@@ -480,7 +505,8 @@ class _SettingsViewState extends State<SettingsView> {
           const SizedBox(height: 18),
           Panel(
             title: 'Retries, parallelism and the session hour',
-            subtitle: 'The round stops a session after the hour, rests, and '
+            subtitle:
+                'The round stops a session after the hour, rests, and '
                 'starts it again as a fresh session. Parallelism is capped at '
                 '3, with 30-60 s between starts.',
             child: Column(
@@ -488,8 +514,7 @@ class _SettingsViewState extends State<SettingsView> {
               children: [
                 _row([
                   _field('parallel', 'Parallel accounts', digits: true),
-                  _field('gap', 'Start gap (s or min-max)',
-                      hint: '30-60'),
+                  _field('gap', 'Start gap (s or min-max)', hint: '30-60'),
                   _field('retries', 'Retries', digits: true),
                   _field('retryDelay', 'Retry delay (s)', digits: true),
                 ]),
@@ -503,19 +528,20 @@ class _SettingsViewState extends State<SettingsView> {
                 ]),
                 const SizedBox(height: 4),
                 _switches([
-                  ('Leave the codespace running', _noStop,
-                      (v) => _noStop = v),
-                  ('Refresh only what GitHub stopped', _refresh,
-                      (v) => _refresh = v),
+                  ('Leave the codespace running', _noStop, (v) => _noStop = v),
+                  (
+                    'Refresh only what GitHub stopped',
+                    _refresh,
+                    (v) => _refresh = v,
+                  ),
                 ]),
                 const SizedBox(height: 4),
                 Text(
                   'Keepalive needs "leave running": nothing would stay up '
                   'otherwise. Refresh and "leave running" contradict each '
                   'other.',
-                  style: Theme.of(context).textTheme.bodySmall?.copyWith(
-                        color: scheme.onSurfaceVariant,
-                      ),
+                  style: Theme.of(context).textTheme.bodySmall
+                      ?.copyWith(color: scheme.onSurfaceVariant),
                 ),
               ],
             ),
@@ -524,11 +550,16 @@ class _SettingsViewState extends State<SettingsView> {
             const SizedBox(height: 14),
             Text(
               _error!,
-              style: TextStyle(color: scheme.error, fontWeight: FontWeight.w600),
+              style: TextStyle(
+                color: scheme.error,
+                fontWeight: FontWeight.w600,
+              ),
             ),
           ],
           const SizedBox(height: 18),
-          Row(
+          Wrap(
+            spacing: 12,
+            runSpacing: 12,
             children: [
               FilledButton.icon(
                 onPressed: _saving ? null : () => _save(app),
@@ -541,7 +572,6 @@ class _SettingsViewState extends State<SettingsView> {
                     : const Icon(Icons.save_outlined, size: 18),
                 label: const Text('Save settings'),
               ),
-              const SizedBox(width: 12),
               OutlinedButton.icon(
                 onPressed: _saving ? null : () => _reset(app),
                 icon: const Icon(Icons.restore_rounded, size: 18),
@@ -627,26 +657,31 @@ class _SettingsViewState extends State<SettingsView> {
   }
 
   Widget _switches(List<(String, bool, ValueChanged<bool>)> items) {
-    return Wrap(
-      spacing: 20,
-      runSpacing: 4,
-      children: [
-        for (final (label, value, onChanged) in items)
-          SizedBox(
-            width: 290,
-            child: Row(
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                Switch(
-                  value: value,
-                  onChanged: (next) => setState(() => onChanged(next)),
+    return LayoutBuilder(
+      builder: (context, constraints) {
+        final width = constraints.maxWidth < 290 ? constraints.maxWidth : 290.0;
+        return Wrap(
+          spacing: 20,
+          runSpacing: 4,
+          children: [
+            for (final (label, value, onChanged) in items)
+              SizedBox(
+                width: width,
+                child: Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Switch(
+                      value: value,
+                      onChanged: (next) => setState(() => onChanged(next)),
+                    ),
+                    const SizedBox(width: 6),
+                    Flexible(child: Text(label)),
+                  ],
                 ),
-                const SizedBox(width: 6),
-                Flexible(child: Text(label)),
-              ],
-            ),
-          ),
-      ],
+              ),
+          ],
+        );
+      },
     );
   }
 }

@@ -39,10 +39,12 @@ class _LogsViewState extends State<LogsView> {
 
   void _snack(BuildContext context, String message, {bool error = false}) {
     final scheme = Theme.of(context).colorScheme;
-    ScaffoldMessenger.of(context).showSnackBar(SnackBar(
-      content: Text(message),
-      backgroundColor: error ? scheme.error : null,
-    ));
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(
+        content: Text(message),
+        backgroundColor: error ? scheme.error : null,
+      ),
+    );
   }
 
   Future<void> _save(AppController app) async {
@@ -76,7 +78,8 @@ class _LogsViewState extends State<LogsView> {
           padding: const EdgeInsets.fromLTRB(24, 8, 24, 24),
           child: Panel(
             title: 'Console',
-            subtitle: 'Everything the run printed, newest at the bottom. '
+            subtitle:
+                'Everything the run printed, newest at the bottom. '
                 '${logs.entries.length} line(s) kept.',
             trailing: StatusChip(
               label: logs.autoScroll ? 'following' : 'paused',
@@ -102,14 +105,18 @@ class _LogsViewState extends State<LogsView> {
                           decoration: InputDecoration(
                             isDense: true,
                             hintText: 'Filter the log',
-                            prefixIcon: const Icon(Icons.search_rounded,
-                                size: 20),
+                            prefixIcon: const Icon(
+                              Icons.search_rounded,
+                              size: 20,
+                            ),
                             suffixIcon: logs.query.isEmpty
                                 ? null
                                 : IconButton(
                                     tooltip: 'Clear the filter',
-                                    icon: const Icon(Icons.close_rounded,
-                                        size: 18),
+                                    icon: const Icon(
+                                      Icons.close_rounded,
+                                      size: 18,
+                                    ),
                                     onPressed: () {
                                       _search.clear();
                                       logs.setQuery('');
@@ -119,10 +126,10 @@ class _LogsViewState extends State<LogsView> {
                         ),
                       ),
                       SizedBox(
-                        width: 150,
+                        width: 168,
                         child: DropdownButtonFormField<LogLevel?>(
                           initialValue: logs.minimumLevel,
-                          isDense: true,
+                          isExpanded: true,
                           decoration: const InputDecoration(
                             labelText: 'Minimum level',
                             isDense: true,
@@ -130,23 +137,38 @@ class _LogsViewState extends State<LogsView> {
                           items: const [
                             DropdownMenuItem(
                               value: null,
-                              child: Text('Everything'),
+                              child: Text(
+                                'Everything',
+                                overflow: TextOverflow.ellipsis,
+                              ),
                             ),
                             DropdownMenuItem(
                               value: LogLevel.info,
-                              child: Text('Info'),
+                              child: Text(
+                                'Info',
+                                overflow: TextOverflow.ellipsis,
+                              ),
                             ),
                             DropdownMenuItem(
                               value: LogLevel.success,
-                              child: Text('Ok'),
+                              child: Text(
+                                'Ok',
+                                overflow: TextOverflow.ellipsis,
+                              ),
                             ),
                             DropdownMenuItem(
                               value: LogLevel.warning,
-                              child: Text('Warnings'),
+                              child: Text(
+                                'Warnings',
+                                overflow: TextOverflow.ellipsis,
+                              ),
                             ),
                             DropdownMenuItem(
                               value: LogLevel.error,
-                              child: Text('Errors'),
+                              child: Text(
+                                'Errors',
+                                overflow: TextOverflow.ellipsis,
+                              ),
                             ),
                           ],
                           onChanged: logs.setMinimumLevel,
@@ -167,26 +189,28 @@ class _LogsViewState extends State<LogsView> {
                         onPressed: logs.isEmpty
                             ? null
                             : () async {
-                                final messenger =
-                                    ScaffoldMessenger.of(this.context);
+                                final messenger = ScaffoldMessenger.of(
+                                  this.context,
+                                );
                                 await Clipboard.setData(
                                   ClipboardData(text: logs.text),
                                 );
                                 if (mounted) {
-                                  messenger.showSnackBar(SnackBar(
-                                    content: Text(
-                                      'Copied ${logs.entries.length} line(s) '
-                                      'to the clipboard.',
+                                  messenger.showSnackBar(
+                                    SnackBar(
+                                      content: Text(
+                                        'Copied ${logs.entries.length} line(s) '
+                                        'to the clipboard.',
+                                      ),
                                     ),
-                                  ));
+                                  );
                                 }
                               },
                         icon: const Icon(Icons.copy_all_outlined, size: 18),
                         label: const Text('Copy'),
                       ),
                       OutlinedButton.icon(
-                        onPressed:
-                            logs.isEmpty ? null : () => _save(app),
+                        onPressed: logs.isEmpty ? null : () => _save(app),
                         icon: const Icon(Icons.save_alt_rounded, size: 18),
                         label: const Text('Save'),
                       ),
@@ -201,7 +225,8 @@ class _LogsViewState extends State<LogsView> {
                   Expanded(
                     child: LogConsole(
                       logs: logs,
-                      emptyMessage: 'The console is empty. Start a run or a '
+                      emptyMessage:
+                          'The console is empty. Start a run or a '
                           'quota scan; the log streams here as it happens.',
                     ),
                   ),
@@ -210,10 +235,9 @@ class _LogsViewState extends State<LogsView> {
                     logs.query.isEmpty && logs.minimumLevel == null
                         ? 'Showing every line.'
                         : '${logs.visible.length} of ${logs.entries.length} '
-                            'line(s) match the filter.',
-                    style: Theme.of(context).textTheme.bodySmall?.copyWith(
-                          color: scheme.onSurfaceVariant,
-                        ),
+                              'line(s) match the filter.',
+                    style: Theme.of(context).textTheme.bodySmall
+                        ?.copyWith(color: scheme.onSurfaceVariant),
                   ),
                 ],
               ),
