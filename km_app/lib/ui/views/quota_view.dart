@@ -3,6 +3,7 @@ library;
 
 import 'package:flutter/material.dart';
 
+import '../../models/app_settings.dart';
 import '../../models/quota_entry.dart';
 import '../app_scope.dart';
 import '../widgets/empty_state.dart';
@@ -45,6 +46,10 @@ class _QuotaViewState extends State<QuotaView> {
               entry,
         ];
 
+        final resetLabel = app.settings.source == AccountSourceKind.appwrite
+            ? app.accounts.fleetResetLabel
+            : app.quota.nextReset;
+
         return SingleChildScrollView(
           padding: const EdgeInsets.fromLTRB(24, 8, 24, 32),
           child: Column(
@@ -59,15 +64,15 @@ class _QuotaViewState extends State<QuotaView> {
                     icon: Icons.receipt_long_outlined,
                   ),
                   StatTile(
-                    label: 'Blocked accounts',
-                    value: '${app.accounts.blockedCount}',
+                    label: 'Out of quota',
+                    value: '${app.accounts.outOfQuotaCount}',
                     caption: 'of ${app.accounts.active.length} loaded',
                     icon: Icons.hourglass_bottom_rounded,
                     tone: const Color(0xFFD68A12),
                   ),
                   StatTile(
                     label: 'Next reset',
-                    value: app.quota.nextReset ?? 'not before next month',
+                    value: resetLabel ?? 'not before next month',
                     caption: 'Quota returns on the 1st',
                     icon: Icons.event_available_outlined,
                   ),

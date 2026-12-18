@@ -121,6 +121,27 @@ class AccountsController extends ChangeNotifier {
 
   int get blockedCount => active.length - eligible.length;
 
+  /// Accounts parked because the monthly quota is used up: the shared table's
+  /// `quota = no` rows for the Appwrite source, the local journal blocks
+  /// otherwise. ([blockedCount] also counts rows another PC holds and
+  /// suspended rows, so it is not the same number while a run is going.)
+  int get outOfQuotaCount => _source == AccountSourceKind.appwrite
+      ? _fleet.outOfQuota.length
+      : blockedCount;
+
+  /// The earliest reset date among the parked fleet rows, formatted for the
+  /// tiles; null when nothing is waiting.
+  String? get fleetResetLabel {
+    final dates = [
+      for (final row in _fleet.outOfQuota)
+        if (row.resetAt != null) row.resetAt!,
+    ]..sort();
+    if (dates.isEmpty) {
+      return null;
+    }
+    return formatDate(dates.first.toLocal());
+  }
+
   List<Account> get blockedAccounts => [
     for (final account in active)
       if (!_fleetAllows(account) || quota.accountBlocked(account).isNotEmpty)

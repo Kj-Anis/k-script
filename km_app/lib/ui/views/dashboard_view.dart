@@ -49,6 +49,10 @@ class DashboardView extends StatelessWidget {
         final accounts = app.accounts;
         final config = app.settings.config;
         final eligible = accounts.eligible;
+        final resetLabel =
+            app.settings.source == AccountSourceKind.appwrite
+            ? accounts.fleetResetLabel
+            : app.quota.nextReset;
 
         return SingleChildScrollView(
           padding: const EdgeInsets.fromLTRB(24, 8, 24, 32),
@@ -79,10 +83,10 @@ class DashboardView extends StatelessWidget {
                   ),
                   StatTile(
                     label: 'Out of quota',
-                    value: '${accounts.blockedCount}',
-                    caption: app.quota.nextReset == null
+                    value: '${accounts.outOfQuotaCount}',
+                    caption: resetLabel == null
                         ? 'no saved block'
-                        : 'until ${app.quota.nextReset}',
+                        : 'until $resetLabel',
                     icon: Icons.hourglass_bottom_rounded,
                     tone: const Color(0xFFD68A12),
                   ),

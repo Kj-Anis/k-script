@@ -324,7 +324,7 @@ class _AccountsViewState extends State<AccountsView> {
               Panel(
                 title: 'Accounts',
                 subtitle: '${accounts.active.length} in the selected source, '
-                    '${accounts.blockedCount} out of quota'
+                    '${accounts.outOfQuotaCount} out of quota'
                     '${accounts.search.trim().isEmpty ? '' : ' · ${rows.length} match the filter'}.',
                 trailing: SizedBox(
                   width: 260,
