@@ -47,5 +47,8 @@ app.*.map.json
 # Local build secrets for --dart-define-from-file (never commit)
 /secrets.json
 
+# Runtime files copied into the build bundle (gh CLI, ssh, VC++ runtime)
+/bundled/
+
 # Widget Preview related
 .widget_preview/

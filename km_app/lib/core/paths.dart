@@ -101,7 +101,9 @@ class AppPaths {
     return null;
   }
 
-  /// First folder with a quota file, then the repository root, then cwd.
+  /// First folder with a quota file, then the repository root, then the
+  /// user's app-data folder — a fresh PC has no repository files, but
+  /// `%APPDATA%\km_app` is always writable.
   static String findStateDir() {
     for (final dir in searchRoots) {
       if (File(joinPath(dir.path, 'codespaces-quota.json')).existsSync() ||
@@ -116,6 +118,6 @@ class AppPaths {
     if (findTokenFile() != null) {
       return File(findTokenFile()!).parent.path;
     }
-    return Directory.current.path;
+    return dataDir.path;
   }
 }

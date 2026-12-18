@@ -9,8 +9,9 @@ import '../core/paths.dart';
 class GhLocator {
   GhLocator._();
 
-  /// `--gh`, then `GH_BIN`/`GH_PATH`, then PATH, then the usual folders.
-  static String? locate({String? explicit}) {
+  /// `--gh`, then `GH_BIN`/`GH_PATH`, then the copy bundled next to the app
+  /// (`gh/gh.exe`), then PATH, then the usual system folders.
+  static String? locate({String? explicit, String? executablePath}) {
     final direct = explicit?.trim();
     if (direct != null && direct.isNotEmpty) {
       final candidate = _asExecutable(direct);
@@ -25,6 +26,15 @@ class GhLocator {
         continue;
       }
       final candidate = _asExecutable(value);
+      if (candidate != null) {
+        return candidate;
+      }
+    }
+
+    // The release build ships gh (with ssh) in a `gh` folder next to the exe.
+    final appDir = File(executablePath ?? Platform.resolvedExecutable).parent;
+    for (final folder in const ['gh', 'gh/bin', 'bin', '.']) {
+      final candidate = _asExecutable(joinPath(appDir.path, folder));
       if (candidate != null) {
         return candidate;
       }

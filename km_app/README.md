@@ -43,6 +43,29 @@ for the operator's PCs only and must not be shared publicly. Without the
 `--dart-define-from-file` flag the build embeds nothing and needs the key in
 Settings, as before.
 
+### Bundled runtime (nothing to install on the other PC)
+
+`km_app/bundled/` is copied into the `Release` folder by the Windows CMake
+install step, so the folder is self-contained:
+
+| In `Release/` | Why |
+| --- | --- |
+| `gh/gh.exe` | GitHub CLI 2.107.0 (official `gh_2.107.0_windows_amd64.zip`, SHA-256 `c3614688…c2135`) |
+| `gh/ssh.exe`, `gh/ssh-keygen.exe`, `gh/libcrypto.dll` | OpenSSH client 9.5p2, which `gh codespace ssh` runs; `GhRunner` puts this folder first on `PATH` for the child process |
+| `msvcp140.dll`, `vcruntime140.dll`, `vcruntime140_1.dll` | VC++ 14.44 runtime that `km_app.exe` imports; app-local, so no VC++ redistributable install |
+| `data/`, `flutter_windows.dll` | Flutter engine and the AOT snapshot (with the embedded fleet connection) |
+
+`GhLocator` looks beside the executable (`gh/gh.exe`) before `PATH` or a
+system install, so the bundled copy wins; an explicit `gh executable` in
+Settings or `GH_BIN`/`GH_PATH` still overrides it. `bundled/` is git-ignored
+(binaries stay out of the repository); on a build machine recreate it from
+the official GitHub CLI zip, `System32\OpenSSH\{ssh,ssh-keygen}.exe` +
+`System32\libcrypto.dll`, and the three VC++ DLLs from `System32`.
+
+A target PC needs only Windows 10 (1809+) / 11 x64 and internet access: copy
+the whole `Release` folder, run `km_app.exe`, press Run. TLS uses the Windows
+certificate store; no `gh`, OpenSSH or VC++ installer is needed.
+
 Tests analyse and exercise the pipeline without GitHub, without `gh` and
 without waiting:
 
@@ -254,10 +277,14 @@ It needs *Live updates* on with the fleet login filled in, and it is not part of
 
 ## Requirements
 
-* Flutter 3.47 / Dart 3.13 (this machine: `G:\Android-Setup\flutter`).
-* `gh` 2.x on `PATH`, via `GH_BIN`, or the portable copy at
-  `G:\win-apps\Github-Cli\bin\gh.exe` — needed for `gh codespace ssh`, the
-  forwarded port and the log tail.
+* A target PC: Windows 10 (1809+) or 11 x64, internet access, and the
+  `Release` folder copied whole — it carries `gh`, OpenSSH `ssh` and the
+  VC++ runtime (see *Bundled runtime* above).
+* Building from source: Flutter 3.47 / Dart 3.13 (this machine:
+  `G:\Android-Setup\flutter`), `secrets.json` for the embedded connection,
+  and a populated `km_app/bundled/` folder. A separate `gh` on `PATH`, via
+  `GH_BIN` or in Settings, is still used when present (and is never needed
+  with the bundled folder).
 * Windows: the certificate store is used by default. A trimmed store can point
   at a PEM bundle in Settings, or verification can be disabled as a last
   resort, mirroring `--ca-bundle` / `--insecure`.

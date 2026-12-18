@@ -93,6 +93,14 @@ install(DIRECTORY "${NATIVE_ASSETS_DIR}"
    DESTINATION "${INSTALL_BUNDLE_LIB_DIR}"
    COMPONENT Runtime)
 
+# Runtime dependencies bundled with the app: the VC++ runtime DLLs next to the
+# exe and the gh CLI (+ ssh) in gh/. Populated locally on the build machine.
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/../bundled")
+  install(DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/../bundled/"
+    DESTINATION "${CMAKE_INSTALL_PREFIX}"
+    COMPONENT Runtime)
+endif()
+
 # Fully re-copy the assets directory on each build to avoid having stale files
 # from a previous install.
 set(FLUTTER_ASSET_DIR_NAME "flutter_assets")

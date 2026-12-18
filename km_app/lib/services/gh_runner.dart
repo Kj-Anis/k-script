@@ -70,6 +70,27 @@ class SystemGhRunner implements GhRunner {
     env.remove('GITHUB_TOKEN');
     env['GH_NO_UPDATE_NOTIFIER'] = '1';
     env['GH_PROMPT_DISABLED'] = '1';
+    final exe = executable;
+    if (exe != null && exe.trim().isNotEmpty) {
+      // `gh codespace ssh` hands the session to OpenSSH's `ssh`. The bundled
+      // ssh lives beside a bundled gh, so that folder goes first on PATH for
+      // the child process; an installed gh keeps the system ssh.
+      final dir = File(exe).parent.path;
+      String? pathKey;
+      for (final key in env.keys) {
+        if (key.toLowerCase() == 'path') {
+          pathKey = key;
+          break;
+        }
+      }
+      final separator = Platform.isWindows ? ';' : ':';
+      if (pathKey == null) {
+        env['PATH'] = dir;
+      } else {
+        final existing = env[pathKey] ?? '';
+        env[pathKey] = existing.isEmpty ? dir : '$dir$separator$existing';
+      }
+    }
     return env;
   }
 
