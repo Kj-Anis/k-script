@@ -111,7 +111,11 @@ The rules a run follows:
 
 1. Read the table and sort the usable rows oldest `lastRunAt` first.
 2. Skip `suspend`, skip `quota = no` until `resetAt` has passed, skip rows
-   another PC holds.
+   another PC holds. The account limit counts only rows actually claimed: a
+   skipped `quota = no` row does not use up one of the N slots, so the scan
+   keeps going and fills the run with the next usable rows. When `resetAt`
+   passes, the row is put back to `quota = yes` and joins the pool again with
+   no manual step.
 3. Claim through an Appwrite transaction: the claim is staged, then committed.
    If another PC committed the same row first, the server answers
    `409 transaction_conflict`, so exactly one PC gets the account and the other

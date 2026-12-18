@@ -320,9 +320,10 @@ class AppController extends ChangeNotifier {
       if (!settings.appwrite.isConfigured) {
         return 'the Appwrite connection is not configured yet.';
       }
-      final limit = settings.config.accountLimit > 0
-          ? settings.config.accountLimit
-          : 100;
+      // The dashboard's 0 means "all eligible accounts"; the ledger reads 0 as
+      // no cap. Out-of-quota rows are skipped without using up the limit, so a
+      // run of 200 still gets 200 usable accounts when the table has spares.
+      final limit = settings.config.accountLimit;
       FleetAcquisition acquired;
       try {
         acquired = await fleet.acquire(settings.appwrite, limit: limit);

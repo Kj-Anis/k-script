@@ -226,6 +226,44 @@ void main() {
       expect(result.claims, hasLength(2));
     });
 
+    test('out-of-quota rows do not use up the limit; spare rows fill it', () async {
+      final reset = DateTime.utc(2027, 1, 1);
+      final setup = build([
+        row('empty1', quota: false, resetAt: reset),
+        row('empty2', quota: false, resetAt: reset),
+        row('free1'),
+        row('free2'),
+        row('free3'),
+        row('free4'),
+      ]);
+
+      final result = await setup.ledger.acquire(config, limit: 4);
+
+      // The two parked rows come first in the scan order and are skipped; the
+      // next two usable rows are taken so the run still gets its four.
+      expect(
+        result.claims.map((claim) => claim.key),
+        containsAll(['free1', 'free2', 'free3', 'free4']),
+      );
+      expect(result.claims, hasLength(4));
+      expect(result.outOfQuota, 2);
+    });
+
+    test('a limit of zero claims every usable row', () async {
+      final reset = DateTime.utc(2027, 1, 1);
+      final setup = build([
+        row('empty', quota: false, resetAt: reset),
+        row('a'),
+        row('b'),
+        row('c'),
+      ]);
+
+      final result = await setup.ledger.acquire(config, limit: 0);
+
+      expect(result.claims.map((claim) => claim.key), ['a', 'b', 'c']);
+      expect(result.outOfQuota, 1);
+    });
+
     test('takes over a claim left behind by a crashed PC', () async {
       final setup = build([
         row(
