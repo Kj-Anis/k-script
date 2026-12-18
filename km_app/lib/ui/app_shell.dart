@@ -15,6 +15,7 @@ import 'views/dashboard_view.dart';
 import 'views/logs_view.dart';
 import 'views/quota_view.dart';
 import 'views/settings_view.dart';
+import 'widgets/status_chip.dart';
 
 class KmApp extends StatelessWidget {
   const KmApp({super.key});
@@ -85,7 +86,6 @@ class _AppShellState extends State<AppShell> {
   @override
   Widget build(BuildContext context) {
     final app = AppScope.of(context);
-    final scheme = Theme.of(context).colorScheme;
 
     if (!app.initialized) {
       return const Scaffold(
@@ -189,23 +189,15 @@ class _AppShellState extends State<AppShell> {
                 onStop: () => _stop(app),
                 app: app,
               ),
-              VerticalDivider(
-                width: 1,
-                color: scheme.outlineVariant.withValues(alpha: 0.7),
-              ),
               Expanded(
                 child: Column(
                   children: [
                     _TopBar(
                       title: _titleFor(_index),
-                      index: _index,
+                      subtitle: _subtitleFor(app),
                       app: app,
                       onToggleTheme: () => _toggleTheme(app),
                       onSettings: () => setState(() => _index = 4),
-                    ),
-                    Divider(
-                      height: 1,
-                      color: scheme.outlineVariant.withValues(alpha: 0.7),
                     ),
                     Expanded(
                       child: IndexedStack(index: _index, children: pages),
@@ -226,6 +218,16 @@ class _AppShellState extends State<AppShell> {
         2 => 'Quota',
         3 => 'Logs',
         _ => 'Settings',
+      };
+
+  String _subtitleFor(AppController app) => switch (_index) {
+        0 => '${app.settings.source == AccountSourceKind.appwrite ? 'Appwrite fleet' : 'Token file'}'
+            ' · claiming as ${app.machineName}',
+        1 => '${app.accounts.active.length} loaded · '
+            '${app.accounts.fleet.ready.length} ready to claim',
+        2 => 'Quota journal and the monthly reset',
+        3 => 'Pipeline output from the current session',
+        _ => 'Connection, fleet identity and pipeline defaults',
       };
 }
 
@@ -248,97 +250,178 @@ class _Rail extends StatelessWidget {
   Widget build(BuildContext context) {
     final scheme = Theme.of(context).colorScheme;
     final busy = app.run.isRunning;
+    final extended = MediaQuery.sizeOf(context).width >= 1180;
 
-    return NavigationRail(
-      extended: MediaQuery.sizeOf(context).width >= 1180,
-      backgroundColor: scheme.surfaceContainerLow,
-      selectedIndex: index,
-      onDestinationSelected: onChanged,
-      labelType: MediaQuery.sizeOf(context).width >= 1180
-          ? NavigationRailLabelType.none
-          : NavigationRailLabelType.all,
-      leading: Padding(
-        padding: const EdgeInsets.symmetric(vertical: 16),
-        child: Column(
-          children: [
-            Container(
-              width: 40,
-              height: 40,
-              decoration: BoxDecoration(
-                gradient: const LinearGradient(
-                  colors: [Color(0xFF4F7CFF), Color(0xFF23D3A2)],
-                ),
-                borderRadius: BorderRadius.circular(12),
-              ),
-              child: const Center(
-                child: Text(
-                  'KM',
-                  style: TextStyle(
-                    color: Colors.white,
-                    fontWeight: FontWeight.w800,
-                    fontSize: 13,
-                    letterSpacing: 0.5,
+    return DecoratedBox(
+      decoration: BoxDecoration(
+        color: scheme.surfaceContainerLow,
+        border: Border(
+          right: BorderSide(color: scheme.outlineVariant.withValues(alpha: 0.6)),
+        ),
+      ),
+      child: NavigationRail(
+        extended: extended,
+        minExtendedWidth: 236,
+        selectedIndex: index,
+        onDestinationSelected: onChanged,
+        labelType: extended
+            ? NavigationRailLabelType.none
+            : NavigationRailLabelType.all,
+        leading: Padding(
+          padding: EdgeInsets.fromLTRB(
+            extended ? 20 : 8,
+            18,
+            extended ? 20 : 8,
+            10,
+          ),
+          child: SizedBox(
+            width: extended ? 196 : 48,
+            child: Row(
+              mainAxisAlignment:
+                  extended ? MainAxisAlignment.start : MainAxisAlignment.center,
+              children: [
+                Container(
+                  width: 40,
+                  height: 40,
+                  decoration: BoxDecoration(
+                    gradient: const LinearGradient(
+                      colors: [Color(0xFF4F7CFF), Color(0xFF23D3A2)],
+                    ),
+                    borderRadius: BorderRadius.circular(13),
+                    boxShadow: [
+                      BoxShadow(
+                        color: const Color(0xFF4F7CFF).withValues(alpha: 0.35),
+                        blurRadius: 14,
+                        offset: const Offset(0, 5),
+                      ),
+                    ],
+                  ),
+                  child: const Center(
+                    child: Text(
+                      'KM',
+                      style: TextStyle(
+                        color: Colors.white,
+                        fontWeight: FontWeight.w800,
+                        fontSize: 13,
+                        letterSpacing: 0.5,
+                      ),
+                    ),
                   ),
                 ),
-              ),
-            ),
-          ],
-        ),
-      ),
-      trailing: Expanded(
-        child: Column(
-          children: [
-            const Spacer(),
-            Padding(
-              padding: const EdgeInsets.only(bottom: 8),
-              child: IconButton(
-                tooltip: busy ? 'Stop the run (Esc)' : 'Run (F5)',
-                onPressed: busy ? onStop : onRun,
-                icon: Icon(
-                  busy ? Icons.stop_circle_outlined : Icons.play_circle_outline,
-                ),
-                color: busy ? scheme.error : scheme.primary,
-              ),
-            ),
-            Padding(
-              padding: const EdgeInsets.only(bottom: 16),
-              child: Text(
-                busy ? 'stop' : 'run',
-                style: Theme.of(context).textTheme.labelSmall?.copyWith(
-                      color: scheme.onSurfaceVariant,
+                if (extended) ...[
+                  const SizedBox(width: 12),
+                  Expanded(
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        Text(
+                          'KM Codespaces',
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: Theme.of(context).textTheme.titleMedium?.copyWith(
+                                fontWeight: FontWeight.w800,
+                                letterSpacing: 0.2,
+                              ),
+                        ),
+                        Text(
+                          'Fleet console',
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: Theme.of(context).textTheme.labelSmall?.copyWith(
+                                color: scheme.onSurfaceVariant,
+                                letterSpacing: 0.3,
+                              ),
+                        ),
+                      ],
                     ),
-              ),
+                  ),
+                ],
+              ],
             ),
-          ],
+          ),
         ),
+        trailing: Expanded(
+          child: Padding(
+            padding: EdgeInsets.fromLTRB(
+              extended ? 18 : 10,
+              0,
+              extended ? 18 : 10,
+              18,
+            ),
+            child: Column(
+              mainAxisAlignment: MainAxisAlignment.end,
+              children: [
+                if (extended)
+                  SizedBox(
+                    width: 200,
+                    child: busy
+                        ? OutlinedButton.icon(
+                            onPressed: onStop,
+                            icon: const Icon(Icons.stop_rounded, size: 18),
+                            label: const Text('Stop run'),
+                            style: OutlinedButton.styleFrom(
+                              foregroundColor: scheme.error,
+                              side: BorderSide(
+                                color: scheme.error.withValues(alpha: 0.5),
+                              ),
+                              padding: const EdgeInsets.symmetric(vertical: 14),
+                            ),
+                          )
+                        : FilledButton.icon(
+                            onPressed: onRun,
+                            icon: const Icon(Icons.play_arrow_rounded, size: 18),
+                            label: const Text('Run fleet'),
+                            style: FilledButton.styleFrom(
+                              padding: const EdgeInsets.symmetric(vertical: 14),
+                            ),
+                          ),
+                  )
+                else
+                  busy
+                      ? IconButton.filledTonal(
+                          tooltip: 'Stop the run (Esc)',
+                          onPressed: onStop,
+                          color: scheme.error,
+                          icon: const Icon(Icons.stop_rounded),
+                        )
+                      : IconButton.filled(
+                          tooltip: 'Run (F5)',
+                          onPressed: onRun,
+                          icon: const Icon(Icons.play_arrow_rounded),
+                        ),
+              ],
+            ),
+          ),
+        ),
+        destinations: const [
+          NavigationRailDestination(
+            icon: Icon(Icons.dashboard_outlined),
+            selectedIcon: Icon(Icons.dashboard_rounded),
+            label: Text('Dashboard'),
+          ),
+          NavigationRailDestination(
+            icon: Icon(Icons.people_outline_rounded),
+            selectedIcon: Icon(Icons.people_rounded),
+            label: Text('Accounts'),
+          ),
+          NavigationRailDestination(
+            icon: Icon(Icons.hourglass_bottom_outlined),
+            selectedIcon: Icon(Icons.hourglass_bottom_rounded),
+            label: Text('Quota'),
+          ),
+          NavigationRailDestination(
+            icon: Icon(Icons.terminal_outlined),
+            selectedIcon: Icon(Icons.terminal_rounded),
+            label: Text('Logs'),
+          ),
+          NavigationRailDestination(
+            icon: Icon(Icons.settings_outlined),
+            selectedIcon: Icon(Icons.settings_rounded),
+            label: Text('Settings'),
+          ),
+        ],
       ),
-      destinations: const [
-        NavigationRailDestination(
-          icon: Icon(Icons.dashboard_outlined),
-          selectedIcon: Icon(Icons.dashboard_rounded),
-          label: Text('Dashboard'),
-        ),
-        NavigationRailDestination(
-          icon: Icon(Icons.people_outline_rounded),
-          selectedIcon: Icon(Icons.people_rounded),
-          label: Text('Accounts'),
-        ),
-        NavigationRailDestination(
-          icon: Icon(Icons.hourglass_bottom_outlined),
-          selectedIcon: Icon(Icons.hourglass_bottom_rounded),
-          label: Text('Quota'),
-        ),
-        NavigationRailDestination(
-          icon: Icon(Icons.terminal_outlined),
-          selectedIcon: Icon(Icons.terminal_rounded),
-          label: Text('Logs'),
-        ),
-        NavigationRailDestination(
-          icon: Icon(Icons.settings_outlined),
-          selectedIcon: Icon(Icons.settings_rounded),
-          label: Text('Settings'),
-        ),
-      ],
     );
   }
 }
@@ -346,14 +429,14 @@ class _Rail extends StatelessWidget {
 class _TopBar extends StatelessWidget {
   const _TopBar({
     required this.title,
-    required this.index,
+    required this.subtitle,
     required this.app,
     required this.onToggleTheme,
     required this.onSettings,
   });
 
   final String title;
-  final int index;
+  final String subtitle;
   final AppController app;
   final VoidCallback onToggleTheme;
   final VoidCallback onSettings;
@@ -365,46 +448,96 @@ class _TopBar extends StatelessWidget {
     final busy = run.isRunning;
 
     return Container(
-      height: 64,
+      height: 68,
       padding: const EdgeInsets.symmetric(horizontal: 24),
-      color: scheme.surfaceContainerLow,
+      decoration: BoxDecoration(
+        color: scheme.surfaceContainerLow,
+        border: Border(
+          bottom: BorderSide(color: scheme.outlineVariant.withValues(alpha: 0.6)),
+        ),
+      ),
       child: Row(
         children: [
-          Text(
-            title,
-            style: Theme.of(context).textTheme.titleMedium?.copyWith(
-                  fontWeight: FontWeight.w700,
-                  letterSpacing: -0.2,
+          Expanded(
+            child: Column(
+              mainAxisAlignment: MainAxisAlignment.center,
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(
+                  title,
+                  style: Theme.of(context).textTheme.titleMedium?.copyWith(
+                        fontWeight: FontWeight.w800,
+                        letterSpacing: -0.2,
+                      ),
                 ),
-          ),
-          const SizedBox(width: 14),
-          if (busy)
-            Text(
-              '${run.mode.label} · ${run.status.label.toLowerCase()}',
-              style: Theme.of(context).textTheme.bodySmall?.copyWith(
-                    color: scheme.onSurfaceVariant,
-                  ),
+                const SizedBox(height: 1),
+                Text(
+                  subtitle,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: Theme.of(context).textTheme.bodySmall?.copyWith(
+                        color: scheme.onSurfaceVariant,
+                      ),
+                ),
+              ],
             ),
-          const Spacer(),
-          if (busy)
+          ),
+          const SizedBox(width: 12),
+          if (app.settings.liveUpdates) ...[
+            StatusChip(
+              label: app.liveConnected ? 'live' : 'offline',
+              tone: app.liveConnected ? StatusTone.success : StatusTone.warning,
+              icon: app.liveConnected
+                  ? Icons.bolt_rounded
+                  : Icons.bolt_outlined,
+            ),
+            const SizedBox(width: 10),
+          ],
+          if (busy) ...[
+            StatusChip(
+              label: '${run.mode.label} ${run.progress.label}',
+              tone: StatusTone.info,
+              icon: Icons.play_arrow_rounded,
+            ),
+            const SizedBox(width: 6),
             TextButton.icon(
               onPressed: () => app.run.stop(),
               icon: const Icon(Icons.stop_rounded, size: 18),
               label: const Text('Stop'),
               style: TextButton.styleFrom(foregroundColor: scheme.error),
             ),
+          ],
           IconButton(
             tooltip: 'Toggle the theme',
             onPressed: onToggleTheme,
+            style: IconButton.styleFrom(
+              backgroundColor: scheme.surfaceContainer,
+              side: BorderSide(
+                color: scheme.outlineVariant.withValues(alpha: 0.6),
+              ),
+              shape: RoundedRectangleBorder(
+                borderRadius: BorderRadius.circular(12),
+              ),
+            ),
             icon: Icon(
               app.settings.theme == AppThemeMode.dark
                   ? Icons.light_mode_outlined
                   : Icons.dark_mode_outlined,
             ),
           ),
+          const SizedBox(width: 8),
           IconButton(
             tooltip: 'Settings (Ctrl+,)',
             onPressed: onSettings,
+            style: IconButton.styleFrom(
+              backgroundColor: scheme.surfaceContainer,
+              side: BorderSide(
+                color: scheme.outlineVariant.withValues(alpha: 0.6),
+              ),
+              shape: RoundedRectangleBorder(
+                borderRadius: BorderRadius.circular(12),
+              ),
+            ),
             icon: const Icon(Icons.settings_outlined),
           ),
         ],

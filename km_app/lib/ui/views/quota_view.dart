@@ -7,6 +7,7 @@ import '../../models/quota_entry.dart';
 import '../app_scope.dart';
 import '../widgets/empty_state.dart';
 import '../widgets/panel.dart';
+import '../widgets/stat_grid.dart';
 import '../widgets/stat_tile.dart';
 import '../widgets/status_chip.dart';
 
@@ -49,48 +50,34 @@ class _QuotaViewState extends State<QuotaView> {
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.stretch,
             children: [
-              Wrap(
-                spacing: 12,
-                runSpacing: 12,
+              StatGrid(
                 children: [
-                  SizedBox(
-                    width: 234,
-                    child: StatTile(
-                      label: 'Journal entries',
-                      value: '${app.quota.entries.length}',
-                      caption: app.quota.jsonFile.uri.pathSegments.last,
-                      icon: Icons.receipt_long_outlined,
-                    ),
+                  StatTile(
+                    label: 'Journal entries',
+                    value: '${app.quota.entries.length}',
+                    caption: app.quota.jsonFile.uri.pathSegments.last,
+                    icon: Icons.receipt_long_outlined,
                   ),
-                  SizedBox(
-                    width: 234,
-                    child: StatTile(
-                      label: 'Blocked accounts',
-                      value: '${app.accounts.blockedCount}',
-                      caption: 'of ${app.accounts.active.length} loaded',
-                      icon: Icons.hourglass_bottom_rounded,
-                      tone: const Color(0xFFD68A12),
-                    ),
+                  StatTile(
+                    label: 'Blocked accounts',
+                    value: '${app.accounts.blockedCount}',
+                    caption: 'of ${app.accounts.active.length} loaded',
+                    icon: Icons.hourglass_bottom_rounded,
+                    tone: const Color(0xFFD68A12),
                   ),
-                  SizedBox(
-                    width: 234,
-                    child: StatTile(
-                      label: 'Next reset',
-                      value: app.quota.nextReset ?? 'not before next month',
-                      caption: 'Quota returns on the 1st',
-                      icon: Icons.event_available_outlined,
-                    ),
+                  StatTile(
+                    label: 'Next reset',
+                    value: app.quota.nextReset ?? 'not before next month',
+                    caption: 'Quota returns on the 1st',
+                    icon: Icons.event_available_outlined,
                   ),
-                  SizedBox(
-                    width: 234,
-                    child: StatTile(
-                      label: 'Internet clock',
-                      value: app.clock.stamp(),
-                      caption: app.clock.isSynced
-                          ? 'synced from GitHub'
-                          : 'device clock (not synced)',
-                      icon: Icons.schedule_rounded,
-                    ),
+                  StatTile(
+                    label: 'Internet clock',
+                    value: app.clock.stamp(),
+                    caption: app.clock.isSynced
+                        ? 'synced from GitHub'
+                        : 'device clock (not synced)',
+                    icon: Icons.schedule_rounded,
                   ),
                 ],
               ),
@@ -175,14 +162,19 @@ class _Header extends StatelessWidget {
           fontWeight: FontWeight.w700,
           letterSpacing: 0.6,
         );
-    return Padding(
-      padding: const EdgeInsets.only(bottom: 6),
+    return Container(
+      margin: const EdgeInsets.only(bottom: 4),
+      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+      decoration: BoxDecoration(
+        color: Theme.of(context).colorScheme.surfaceContainer,
+        borderRadius: BorderRadius.circular(10),
+      ),
       child: Row(
         children: [
-          Expanded(flex: 3, child: Text('KEY', style: style)),
+          Expanded(flex: 2, child: Text('KEY', style: style)),
           Expanded(flex: 3, child: Text('GITHUB ACCOUNT', style: style)),
-          Expanded(flex: 3, child: Text('STATE', style: style)),
-          Expanded(flex: 2, child: Text('CHECKED', style: style)),
+          Expanded(flex: 4, child: Text('STATE', style: style)),
+          Expanded(flex: 3, child: Text('CHECKED', style: style)),
           Expanded(flex: 5, child: Text('NOTE', style: style)),
         ],
       ),
@@ -206,13 +198,14 @@ class _EntryRow extends StatelessWidget {
     final blocked = entry.blocked;
 
     return Padding(
-      padding: const EdgeInsets.symmetric(vertical: 9),
+      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
       child: Row(
         children: [
           Expanded(
-            flex: 3,
+            flex: 2,
             child: Text(
               entry.key,
+              maxLines: 1,
               overflow: TextOverflow.ellipsis,
               style: mono,
             ),
@@ -221,12 +214,13 @@ class _EntryRow extends StatelessWidget {
             flex: 3,
             child: Text(
               entry.account.isEmpty ? '-' : entry.account,
+              maxLines: 1,
               overflow: TextOverflow.ellipsis,
               style: const TextStyle(fontWeight: FontWeight.w600),
             ),
           ),
           Expanded(
-            flex: 3,
+            flex: 4,
             child: Align(
               alignment: Alignment.centerLeft,
               child: blocked
@@ -244,10 +238,15 @@ class _EntryRow extends StatelessWidget {
             ),
           ),
           Expanded(
-            flex: 2,
-            child: Text(
-              entry.checkedAt.isEmpty ? '-' : entry.checkedAt,
-              style: mono,
+            flex: 3,
+            child: Tooltip(
+              message: entry.checkedAt.isEmpty ? '-' : entry.checkedAt,
+              child: Text(
+                entry.checkedAt.isEmpty ? '-' : entry.checkedAt,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: mono,
+              ),
             ),
           ),
           Expanded(
@@ -258,6 +257,7 @@ class _EntryRow extends StatelessWidget {
               overflow: TextOverflow.ellipsis,
               style: Theme.of(context).textTheme.bodySmall?.copyWith(
                     color: scheme.onSurfaceVariant,
+                    height: 1.35,
                   ),
             ),
           ),

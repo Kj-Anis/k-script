@@ -354,13 +354,16 @@ class _SettingsViewState extends State<SettingsView> {
     final app = AppScope.of(context);
     final scheme = Theme.of(context).colorScheme;
 
-    return SingleChildScrollView(
-      padding: const EdgeInsets.fromLTRB(24, 8, 24, 32),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.stretch,
-        children: [
-          Panel(
-            title: 'App',
+    return Column(
+      children: [
+        Expanded(
+          child: SingleChildScrollView(
+            padding: const EdgeInsets.fromLTRB(24, 8, 24, 24),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                Panel(
+                  title: 'App',
             subtitle: 'Theme and where the app looks for its files.',
             trailing: StatusChip(
               label: app.initialized ? 'ready' : 'loading',
@@ -623,21 +626,51 @@ class _SettingsViewState extends State<SettingsView> {
               ],
             ),
           ),
-          if (_error != null) ...[
-            const SizedBox(height: 14),
-            Text(
-              _error!,
-              style: TextStyle(
-                color: scheme.error,
-                fontWeight: FontWeight.w600,
+              ],
+            ),
+          ),
+        ),
+        Container(
+          padding: const EdgeInsets.symmetric(horizontal: 24, vertical: 12),
+          decoration: BoxDecoration(
+            color: scheme.surfaceContainerLow,
+            border: Border(
+              top: BorderSide(
+                color: scheme.outlineVariant.withValues(alpha: 0.7),
               ),
             ),
-          ],
-          const SizedBox(height: 18),
-          Wrap(
-            spacing: 12,
-            runSpacing: 12,
+          ),
+          child: Row(
             children: [
+              Expanded(
+                child: _error != null
+                    ? Text(
+                        _error!,
+                        maxLines: 2,
+                        overflow: TextOverflow.ellipsis,
+                        style: TextStyle(
+                          color: scheme.error,
+                          fontWeight: FontWeight.w600,
+                        ),
+                      )
+                    : Text(
+                        'Changes apply to the next fetch, claim or run. Save '
+                        'writes settings.json in the app data folder.',
+                        maxLines: 2,
+                        overflow: TextOverflow.ellipsis,
+                        style: Theme.of(context).textTheme.bodySmall?.copyWith(
+                              color: scheme.onSurfaceVariant,
+                              height: 1.35,
+                            ),
+                      ),
+              ),
+              const SizedBox(width: 12),
+              OutlinedButton.icon(
+                onPressed: _saving ? null : () => _reset(app),
+                icon: const Icon(Icons.restore_rounded, size: 18),
+                label: const Text('Restore defaults'),
+              ),
+              const SizedBox(width: 10),
               FilledButton.icon(
                 onPressed: _saving ? null : () => _save(app),
                 icon: _saving
@@ -649,15 +682,10 @@ class _SettingsViewState extends State<SettingsView> {
                     : const Icon(Icons.save_outlined, size: 18),
                 label: const Text('Save settings'),
               ),
-              OutlinedButton.icon(
-                onPressed: _saving ? null : () => _reset(app),
-                icon: const Icon(Icons.restore_rounded, size: 18),
-                label: const Text('Restore defaults'),
-              ),
             ],
           ),
-        ],
-      ),
+        ),
+      ],
     );
   }
 

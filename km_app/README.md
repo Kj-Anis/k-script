@@ -68,8 +68,8 @@ The dashboard is the `main()` of the CLI:
 | `--no-create`, `--require-port`, `--skip-deploy`, `--debug` | switches |
 
 One knob has no CLI flag: **Accounts to run**. It picks the first N eligible
-accounts from the selected source (`0` means all of them), and the live
-`[k/N]` progress label is the same one `main()` prints.
+accounts from the selected source (default 200; `0` means all of them), and the
+live `[k/N]` progress label is the same one `main()` prints.
 
 Keyboard: `F5` / rail play button starts, `Esc` stops, `Ctrl+1…5` switches
 pages, `Ctrl+,` opens Settings.

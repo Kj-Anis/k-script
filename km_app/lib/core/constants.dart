@@ -15,6 +15,7 @@ const String defaultUserAgent = userAgent;
 const String defaultRepo = 'github/codespaces-jupyter';
 const String defaultWorker = 'codespaces';
 const int defaultPort = 6080;
+const int defaultAccountLimit = 200;
 const String defaultContainer = 'debian_gui';
 const String defaultClone = 'https://github.com/Kj-Anis/psm2.git';
 const String defaultDeploy = 'CPU_PERCENT=75 WORKER={worker} bash deploy-kryptex.sh';

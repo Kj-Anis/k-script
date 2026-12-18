@@ -45,7 +45,7 @@ class PipelineConfig {
     this.loops = 1,
     this.noCreate = false,
     this.debug = false,
-    this.accountLimit = 0,
+    this.accountLimit = defaultAccountLimit,
   });
 
   /// `--repo`: the repository whose codespace is used or created.
@@ -330,7 +330,7 @@ class PipelineConfig {
       loops: _int(json['loops']) ?? fallback.loops,
       noCreate: json['noCreate'] == true,
       debug: json['debug'] == true,
-      accountLimit: _int(json['accountLimit']) ?? 0,
+      accountLimit: _int(json['accountLimit']) ?? fallback.accountLimit,
     );
   }
 }

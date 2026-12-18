@@ -126,7 +126,17 @@ void main() {
       expect(config.retries, 1);
       expect(config.stopDelayMinutes, 60);
       expect(config.stopBreakMinutes, 10);
-      expect(config.accountLimit, 0);
+      expect(config.accountLimit, 200);
+    });
+
+    test('a saved file without the account count gets the default 200', () {
+      final restored = PipelineConfig.fromJson({'repo': 'o/r'});
+      expect(restored.accountLimit, 200);
+      expect(
+        PipelineConfig.fromJson({'accountLimit': 0}).accountLimit,
+        0,
+        reason: '0 still means every eligible account',
+      );
     });
 
     test('the deploy command interpolates the worker', () {

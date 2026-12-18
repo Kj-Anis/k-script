@@ -160,23 +160,51 @@ class _AccountsViewState extends State<AccountsView> {
                       onSelectionChanged: (value) =>
                           app.setSource(value.first),
                     ),
-                    const SizedBox(height: 16),
-                    Text(
-                      accounts.source == AccountSourceKind.tokenFile
-                          ? app.tokenStore.file.path
-                          : (app.settings.appwrite.isConfigured
-                              ? '${app.settings.appwrite.normalizedEndpoint} · '
-                                  'database ${app.settings.appwrite.databaseId} · '
-                                  'table ${app.settings.appwrite.collectionId}'
-                              : 'The Appwrite connection is not configured yet.'),
-                      style: Theme.of(context).textTheme.bodySmall?.copyWith(
+                    const SizedBox(height: 14),
+                    Container(
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 12,
+                        vertical: 10,
+                      ),
+                      decoration: BoxDecoration(
+                        color: scheme.surfaceContainer,
+                        borderRadius: BorderRadius.circular(10),
+                        border: Border.all(
+                          color: scheme.outlineVariant.withValues(alpha: 0.5),
+                        ),
+                      ),
+                      child: Row(
+                        children: [
+                          Icon(
+                            accounts.source == AccountSourceKind.tokenFile
+                                ? Icons.description_outlined
+                                : Icons.cloud_outlined,
+                            size: 16,
                             color: scheme.onSurfaceVariant,
-                            fontFamily: 'Consolas',
                           ),
+                          const SizedBox(width: 8),
+                          Expanded(
+                            child: Text(
+                              accounts.source == AccountSourceKind.tokenFile
+                                  ? app.tokenStore.file.path
+                                  : (app.settings.appwrite.isConfigured
+                                      ? '${app.settings.appwrite.normalizedEndpoint} · '
+                                          'database ${app.settings.appwrite.databaseId} · '
+                                          'table ${app.settings.appwrite.collectionId}'
+                                      : 'The Appwrite connection is not configured yet.'),
+                              style: Theme.of(context).textTheme.bodySmall?.copyWith(
+                                    color: scheme.onSurfaceVariant,
+                                    fontFamily: 'Consolas',
+                                    height: 1.4,
+                                  ),
+                            ),
+                          ),
+                        ],
+                      ),
                     ),
                     if (accounts.source == AccountSourceKind.appwrite &&
                         accounts.fleet.rows.isNotEmpty) ...[
-                      const SizedBox(height: 14),
+                      const SizedBox(height: 12),
                       Wrap(
                         spacing: 8,
                         runSpacing: 8,
@@ -296,7 +324,8 @@ class _AccountsViewState extends State<AccountsView> {
               Panel(
                 title: 'Accounts',
                 subtitle: '${accounts.active.length} in the selected source, '
-                    '${accounts.blockedCount} out of quota.',
+                    '${accounts.blockedCount} out of quota'
+                    '${accounts.search.trim().isEmpty ? '' : ' · ${rows.length} match the filter'}.',
                 trailing: SizedBox(
                   width: 260,
                   child: TextField(
@@ -396,8 +425,13 @@ class _AccountTable extends StatelessWidget {
 
     return Column(
       children: [
-        Padding(
-          padding: const EdgeInsets.only(bottom: 8),
+        Container(
+          margin: const EdgeInsets.only(bottom: 4),
+          padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+          decoration: BoxDecoration(
+            color: scheme.surfaceContainer,
+            borderRadius: BorderRadius.circular(10),
+          ),
           child: Row(
             children: [
               Expanded(flex: 3, child: Text('LOGIN', style: headerStyle)),
@@ -423,14 +457,19 @@ class _AccountTable extends StatelessWidget {
               final account = rows[index];
               final until = blockedUntil(account);
               final fleetRow = showFleet ? fleetRowOf(account) : null;
+              final note = account.note;
               return Padding(
-                padding: const EdgeInsets.symmetric(vertical: 9),
+                padding: const EdgeInsets.symmetric(
+                  horizontal: 12,
+                  vertical: 10,
+                ),
                 child: Row(
                   children: [
                     Expanded(
                       flex: 3,
                       child: Text(
                         account.login.isEmpty ? '-' : account.login,
+                        maxLines: 1,
                         overflow: TextOverflow.ellipsis,
                         style: const TextStyle(fontWeight: FontWeight.w600),
                       ),
@@ -439,6 +478,7 @@ class _AccountTable extends StatelessWidget {
                       flex: 3,
                       child: Text(
                         account.key,
+                        maxLines: 1,
                         overflow: TextOverflow.ellipsis,
                         style: TextStyle(
                           fontFamily: 'Consolas',
@@ -449,10 +489,15 @@ class _AccountTable extends StatelessWidget {
                     ),
                     Expanded(
                       flex: 4,
-                      child: Text(
-                        account.note.isEmpty ? '-' : account.note,
-                        overflow: TextOverflow.ellipsis,
-                        style: TextStyle(color: scheme.onSurfaceVariant),
+                      child: Tooltip(
+                        message: note.isEmpty ? '-' : note,
+                        waitDuration: const Duration(milliseconds: 500),
+                        child: Text(
+                          note.isEmpty ? '-' : note,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: TextStyle(color: scheme.onSurfaceVariant),
+                        ),
                       ),
                     ),
                     if (showFleet)

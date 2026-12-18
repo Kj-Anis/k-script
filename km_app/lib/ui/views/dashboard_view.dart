@@ -19,6 +19,7 @@ import '../../ui/widgets/account_count_field.dart';
 import '../../ui/widgets/empty_state.dart';
 import '../../ui/widgets/log_console.dart';
 import '../../ui/widgets/panel.dart';
+import '../../ui/widgets/stat_grid.dart';
 import '../../ui/widgets/stat_tile.dart';
 import '../../ui/widgets/status_chip.dart';
 
@@ -67,50 +68,36 @@ class DashboardView extends StatelessWidget {
                 _FleetPanel(app: app),
               ],
               const SizedBox(height: 18),
-              Wrap(
-                spacing: 12,
-                runSpacing: 12,
+              StatGrid(
                 children: [
-                  SizedBox(
-                    width: 234,
-                    child: StatTile(
-                      label: 'Ready to run',
-                      value: '${eligible.length}',
-                      caption: '${accounts.active.length} loaded, '
-                          '${accounts.blockedCount} blocked',
-                      icon: Icons.bolt_rounded,
-                    ),
+                  StatTile(
+                    label: 'Ready to run',
+                    value: '${eligible.length}',
+                    caption: '${accounts.active.length} loaded, '
+                        '${accounts.blockedCount} blocked',
+                    icon: Icons.bolt_rounded,
                   ),
-                  SizedBox(
-                    width: 234,
-                    child: StatTile(
-                      label: 'Out of quota',
-                      value: '${accounts.blockedCount}',
-                      caption: app.quota.nextReset == null
-                          ? 'no saved block'
-                          : 'until ${app.quota.nextReset}',
-                      icon: Icons.hourglass_bottom_rounded,
-                      tone: const Color(0xFFD68A12),
-                    ),
+                  StatTile(
+                    label: 'Out of quota',
+                    value: '${accounts.blockedCount}',
+                    caption: app.quota.nextReset == null
+                        ? 'no saved block'
+                        : 'until ${app.quota.nextReset}',
+                    icon: Icons.hourglass_bottom_rounded,
+                    tone: const Color(0xFFD68A12),
                   ),
-                  SizedBox(
-                    width: 234,
-                    child: StatTile(
-                      label: 'Parallel starts',
-                      value: '${config.parallel}',
-                      caption: '${config.gap.label} apart',
-                      icon: Icons.call_split_rounded,
-                    ),
+                  StatTile(
+                    label: 'Parallel starts',
+                    value: '${config.parallel}',
+                    caption: '${config.gap.label} apart',
+                    icon: Icons.call_split_rounded,
                   ),
-                  SizedBox(
-                    width: 234,
-                    child: StatTile(
-                      label: 'Session hour',
-                      value: '${number(config.stopDelayMinutes)} min',
-                      caption: 'rest ${number(config.stopBreakMinutes)} min '
-                          'before a fresh session',
-                      icon: Icons.timer_outlined,
-                    ),
+                  StatTile(
+                    label: 'Session hour',
+                    value: '${number(config.stopDelayMinutes)} min',
+                    caption: 'rest ${number(config.stopBreakMinutes)} min '
+                        'before a fresh session',
+                    icon: Icons.timer_outlined,
                   ),
                 ],
               ),
@@ -163,18 +150,19 @@ class _Hero extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final scheme = Theme.of(context).colorScheme;
+    final dark = Theme.of(context).brightness == Brightness.dark;
     final run = app.run;
     final busy = run.isRunning;
     final count = app.settings.config.accountLimit;
 
     return Panel(
-      padding: const EdgeInsets.all(24),
+      padding: const EdgeInsets.fromLTRB(24, 22, 24, 24),
       gradient: LinearGradient(
         begin: Alignment.topLeft,
         end: Alignment.bottomRight,
         colors: [
-          scheme.primary.withValues(alpha: 0.20),
-          const Color(0xFF23D3A2).withValues(alpha: 0.08),
+          scheme.primary.withValues(alpha: dark ? 0.22 : 0.14),
+          const Color(0xFF23D3A2).withValues(alpha: dark ? 0.08 : 0.06),
           scheme.surfaceContainerLow.withValues(alpha: 0.0),
         ],
       ),
@@ -188,6 +176,15 @@ class _Hero extends StatelessWidget {
                 child: Column(
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
+                    Text(
+                      'FLEET RUNNER',
+                      style: Theme.of(context).textTheme.labelSmall?.copyWith(
+                            color: scheme.primary,
+                            fontWeight: FontWeight.w800,
+                            letterSpacing: 1.6,
+                          ),
+                    ),
+                    const SizedBox(height: 8),
                     Text(
                       'Run the fleet',
                       style: Theme.of(context).textTheme.headlineSmall?.copyWith(
@@ -221,78 +218,91 @@ class _Hero extends StatelessWidget {
               ),
             ],
           ),
-          const SizedBox(height: 22),
-          Wrap(
-            spacing: 14,
-            runSpacing: 14,
-            crossAxisAlignment: WrapCrossAlignment.end,
-            children: [
-              SizedBox(
-                width: 238,
-                child: DropdownButtonFormField<RunMode>(
-                  initialValue: mode,
-                  isExpanded: true,
-                  decoration: const InputDecoration(
-                    labelText: 'What to do',
-                    isDense: true,
+          const SizedBox(height: 20),
+          Container(
+            padding: const EdgeInsets.all(14),
+            decoration: BoxDecoration(
+              color: scheme.surfaceContainerLow.withValues(
+                alpha: dark ? 0.6 : 0.8,
+              ),
+              borderRadius: BorderRadius.circular(16),
+              border: Border.all(
+                color: scheme.outlineVariant.withValues(alpha: 0.6),
+              ),
+            ),
+            child: Wrap(
+              spacing: 14,
+              runSpacing: 14,
+              crossAxisAlignment: WrapCrossAlignment.end,
+              children: [
+                SizedBox(
+                  width: 238,
+                  child: DropdownButtonFormField<RunMode>(
+                    initialValue: mode,
+                    isExpanded: true,
+                    decoration: const InputDecoration(
+                      labelText: 'What to do',
+                      isDense: true,
+                    ),
+                    items: [
+                      for (final option in RunMode.values)
+                        DropdownMenuItem(
+                          value: option,
+                          child:
+                              Text(option.label, overflow: TextOverflow.ellipsis),
+                        ),
+                    ],
+                    onChanged: busy
+                        ? null
+                        : (value) {
+                            if (value != null) {
+                              onModeChanged(value);
+                            }
+                          },
                   ),
-                  items: [
-                    for (final option in RunMode.values)
-                      DropdownMenuItem(
-                        value: option,
-                        child: Text(option.label, overflow: TextOverflow.ellipsis),
-                      ),
-                  ],
-                  onChanged: busy
-                      ? null
-                      : (value) {
-                          if (value != null) {
-                            onModeChanged(value);
-                          }
-                        },
                 ),
-              ),
-              Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                mainAxisSize: MainAxisSize.min,
-                children: [
-                  Text(
-                    'Accounts to run',
-                    style: Theme.of(context).textTheme.labelMedium?.copyWith(
-                          color: scheme.onSurfaceVariant,
-                          fontWeight: FontWeight.w600,
-                        ),
-                  ),
-                  const SizedBox(height: 6),
-                  AccountCountField(
-                    value: count,
-                    enabled: !busy,
-                    max: 999,
-                    onChanged: (value) => app.setAccountLimit(value),
-                  ),
-                  const SizedBox(height: 2),
-                  Text(
-                    count == 0
-                        ? 'all $eligibleCount eligible account(s)'
-                        : 'first ${count > eligibleCount ? eligibleCount : count} '
-                            'of $eligibleCount eligible account(s)',
-                    style: Theme.of(context).textTheme.bodySmall?.copyWith(
-                          color: scheme.onSurfaceVariant,
-                        ),
-                  ),
-                ],
-              ),
-              FilledButton.icon(
-                onPressed: busy ? null : onRun,
-                icon: const Icon(Icons.play_arrow_rounded),
-                label: Text(mode == RunMode.quotaScan ? 'Scan now' : 'Run'),
-              ),
-              OutlinedButton.icon(
-                onPressed: busy ? onStop : null,
-                icon: const Icon(Icons.stop_rounded),
-                label: const Text('Stop'),
-              ),
-            ],
+                Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Text(
+                      'Accounts to run',
+                      style: Theme.of(context).textTheme.labelMedium?.copyWith(
+                            color: scheme.onSurfaceVariant,
+                            fontWeight: FontWeight.w600,
+                          ),
+                    ),
+                    const SizedBox(height: 6),
+                    AccountCountField(
+                      value: count,
+                      enabled: !busy,
+                      max: 999,
+                      onChanged: (value) => app.setAccountLimit(value),
+                    ),
+                    const SizedBox(height: 2),
+                    Text(
+                      count == 0
+                          ? 'all $eligibleCount eligible account(s)'
+                          : 'first ${count > eligibleCount ? eligibleCount : count} '
+                              'of $eligibleCount eligible account(s)',
+                      style: Theme.of(context).textTheme.bodySmall?.copyWith(
+                            color: scheme.onSurfaceVariant,
+                          ),
+                    ),
+                  ],
+                ),
+                FilledButton.icon(
+                  onPressed: busy ? null : onRun,
+                  icon: const Icon(Icons.play_arrow_rounded),
+                  label: Text(mode == RunMode.quotaScan ? 'Scan now' : 'Run'),
+                ),
+                OutlinedButton.icon(
+                  onPressed: busy ? onStop : null,
+                  icon: const Icon(Icons.stop_rounded),
+                  label: const Text('Stop'),
+                ),
+              ],
+            ),
           ),
           if (run.error != null) ...[
             const SizedBox(height: 16),
