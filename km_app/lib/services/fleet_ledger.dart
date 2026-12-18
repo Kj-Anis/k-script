@@ -53,9 +53,14 @@ class FleetLedger {
   ///
   /// [limit] is the account count from the dashboard; 0 means "no limit" but
   /// the caller usually passes 100.
+  ///
+  /// [heldIds] are rows this run already owns: a top-up between loops passes
+  /// them so they are skipped instead of being claimed again and counted
+  /// against the limit.
   Future<FleetAcquisition> acquire(
     AppwriteConfig config, {
     int limit = 100,
+    Set<String> heldIds = const {},
   }) async {
     final page = await source.fetch(config);
     final now = clock.nowUtc();
@@ -68,6 +73,9 @@ class FleetLedger {
     for (final candidate in candidates) {
       if (limit > 0 && claims.length >= limit) {
         break;
+      }
+      if (heldIds.contains(candidate.id)) {
+        continue;
       }
       if (candidate.status == FleetStatus.suspended) {
         continue;

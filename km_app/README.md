@@ -124,6 +124,13 @@ The rules a run follows:
    row back: `status = inactive`, `claimedBy` cleared, `quota = no` + `resetAt`
    when GitHub said the budget is gone, `status = suspend` when the token is
    dead.
+   When the run loops again (`--loops` 0 or more than 1), it re-reads the
+   table after each pass and claims rows that became free in the meantime —
+   for example a token uploaded while the loop was running — up to the
+   account limit counted over the claims it still holds (`heldIds` keeps its
+   own rows out of the scan). With nothing new free it just repeats the
+   accounts it already has. The run holds these extra claims like the first
+   ones: heartbeat keeps them fresh and the `finally` releases them all.
 5. Re-read the row and re-write `claimedAt` every five minutes during a long
    run; if another PC owns the row now, the heartbeat reports the loss instead
    of writing this PC's name over that claim. A claim older than the *stale

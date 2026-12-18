@@ -210,9 +210,12 @@ class AppController extends ChangeNotifier {
             quota: quota,
             logs: logs,
             clock: clock,
-          )
-          ..fleet = fleet
-          ..fleetConfig = () => settings.appwrite;
+          );
+    run.fleet = fleet;
+    run.fleetConfig = () => settings.appwrite;
+    run.onFleetChanged = () {
+      unawaited(fetchAppwrite());
+    };
     resolvedGhPath = GhLocator.locate(explicit: settings.ghPath);
   }
 

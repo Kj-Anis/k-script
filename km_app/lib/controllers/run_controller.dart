@@ -17,6 +17,7 @@ import '../models/account.dart';
 import '../models/appwrite_config.dart';
 import '../models/codespace.dart';
 import '../models/codespace_state.dart';
+import '../models/fleet_acquisition.dart';
 import '../models/fleet_claim.dart';
 import '../models/fleet_outcome.dart';
 import '../models/pipeline_config.dart';
@@ -56,6 +57,14 @@ class RunController extends ChangeNotifier {
 
   /// Read late so a settings change applies to the next run.
   AppwriteConfig? Function()? fleetConfig;
+
+  /// Called after a loop top-up claimed more rows, so the accounts page can
+  /// refresh its snapshot.
+  void Function()? onFleetChanged;
+
+  /// Builds the `gh` runner; tests substitute a fake.
+  GhRunner Function(String executable, CancellationToken cancellation)?
+  ghRunnerFactory;
 
   final Map<String, FleetClaim> _claims = <String, FleetClaim>{};
   final Set<String> _released = <String>{};
@@ -317,10 +326,12 @@ class RunController extends ChangeNotifier {
     required String ghPath,
     required RunRuntime runtime,
   }) async {
-    final gh = SystemGhRunner(
-      executable: ghPath,
-      cancellation: runtime.cancellation,
-    );
+    final gh =
+        ghRunnerFactory?.call(ghPath, runtime.cancellation) ??
+        SystemGhRunner(
+          executable: ghPath,
+          cancellation: runtime.cancellation,
+        );
 
     for (final account in accounts) {
       final until = quota.accountBlocked(account);
@@ -365,6 +376,11 @@ class RunController extends ChangeNotifier {
       runtime.throwIfCancelled();
       if (endless || config.loops > 1) {
         logs.info('=== loop $loopIndex/$loopLabel ===');
+      }
+      if (loopIndex > 1) {
+        // After each full pass, look at the table again: a token uploaded
+        // while this loop runs is free now and can join the next pass.
+        await _topUpSelection(selected, config, runtime);
       }
 
       final passAccounts = [
@@ -462,6 +478,76 @@ class RunController extends ChangeNotifier {
       final runner = _roundRunner(gh, config, runtime);
       await runner.keepalive(scheduled);
     }
+  }
+
+  /// After a full pass, read the table again and claim rows that became free
+  /// since the run started (a token uploaded on another PC, a monthly reset, a
+  /// released claim), up to the account limit counted over the claims this run
+  /// still holds. New accounts join [selected] for the next pass; when nothing
+  /// is free the loop simply keeps running the accounts it already has.
+  Future<void> _topUpSelection(
+    List<Account> selected,
+    PipelineConfig config,
+    RunRuntime runtime,
+  ) async {
+    final ledger = fleet;
+    final appwrite = fleetConfig?.call();
+    if (ledger == null || appwrite == null) {
+      return;
+    }
+    runtime.throwIfCancelled();
+    final held = <String>{
+      for (final claim in _claims.values)
+        if (!_released.contains(claim.id)) claim.id,
+    };
+    final int limit;
+    if (config.accountLimit > 0) {
+      final remaining = config.accountLimit - held.length;
+      if (remaining <= 0) {
+        return;
+      }
+      limit = remaining;
+    } else {
+      limit = 0;
+    }
+
+    final FleetAcquisition acquired;
+    try {
+      acquired = await ledger.acquire(
+        appwrite,
+        limit: limit,
+        heldIds: held,
+      );
+    } on Object catch (error) {
+      logs.warning('fleet: could not check for more accounts: $error');
+      return;
+    }
+
+    final added = <FleetClaim>[];
+    for (final claim in acquired.claims) {
+      if (_claims.containsKey(claim.key)) {
+        continue;
+      }
+      _claims[claim.key] = claim;
+      _released.remove(claim.id);
+      selected.add(claim.account);
+      added.add(claim);
+    }
+    if (added.isEmpty) {
+      return;
+    }
+    final extras = <String>[
+      if (acquired.outOfQuota > 0) '${acquired.outOfQuota} out of quota',
+      if (acquired.takenByOthers > 0) '${acquired.takenByOthers} in use elsewhere',
+    ];
+    logs.success(
+      'fleet: claimed ${plural(added.length, 'account')} more as '
+      '${ledger.machine}${extras.isEmpty ? '' : ' (${extras.join(', ')})'} '
+      'for the next loop (${held.length + added.length} in this run).',
+    );
+    _progress = _progress.copyWith(total: selected.length);
+    onFleetChanged?.call();
+    notifyListeners();
   }
 
   RoundRunner _roundRunner(
