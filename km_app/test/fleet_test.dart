@@ -17,7 +17,7 @@ import 'support/fakes.dart';
 
 /// The table, in memory. Applies a PATCH the way the server does, so a test
 /// that claims or releases a row sees the same stored values.
-class MemoryFleetSource implements FleetSource {
+class MemoryFleetSource extends FleetSource {
   MemoryFleetSource(List<FleetRow> rows) : rows = [...rows];
 
   final List<FleetRow> rows;
@@ -26,6 +26,9 @@ class MemoryFleetSource implements FleetSource {
 
   /// When set, the next [getRow] returns null (the row vanished mid-claim).
   bool dropNextRead = false;
+
+  /// Rows whose claim loses the race, as if another PC committed first.
+  final Set<String> loseClaim = <String>{};
 
   FleetRow? _find(String id) {
     for (final row in rows) {
@@ -109,6 +112,19 @@ class MemoryFleetSource implements FleetSource {
     );
     rows.add(row);
     return row;
+  }
+
+  @override
+  Future<FleetRow?> claimRow(
+    AppwriteConfig config,
+    String id,
+    Map<String, dynamic> data,
+    String machine,
+  ) async {
+    if (loseClaim.contains(id)) {
+      return null;
+    }
+    return super.claimRow(config, id, data, machine);
   }
 }
 
@@ -274,6 +290,23 @@ void main() {
       expect(result.takenByOthers, 1);
     });
 
+    test('a row lost to another PC does not stop the next one', () async {
+      final setup = build([row('a'), row('b')]);
+      setup.source.loseClaim.add('a');
+
+      final result = await setup.ledger.acquire(config);
+
+      expect(result.claims.map((claim) => claim.key), ['b']);
+      expect(result.takenByOthers, 1);
+      expect(
+        setup.log.any((line) => line.contains('was taken by another KM')),
+        isTrue,
+      );
+      // The row it lost is left alone: the winner's claim is untouched.
+      final lost = setup.source.rows.firstWhere((item) => item.login == 'a');
+      expect(lost.claimedBy, isEmpty);
+    });
+
     test('rows without a token are never claimed', () async {
       final setup = build([
         const FleetRow(id: 'blank', login: 'blank', token: ''),
@@ -375,6 +408,35 @@ void main() {
       final stored = setup.source.rows.single;
       expect(stored.claimedAt!.isAfter(first!), isTrue);
       expect(stored.claimedBy, 'DESKTOP-1');
+    });
+
+    test('never writes over a claim another PC took over', () async {
+      final setup = build([row('stolen')]);
+      final acquired = await setup.ledger.acquire(config);
+
+      // Another PC decided this claim was stale and started using the account.
+      final index = setup.source.rows.indexWhere(
+        (item) => item.login == 'stolen',
+      );
+      setup.source.rows[index] = setup.source.rows[index].copyWith(
+        claimedBy: 'DESKTOP-2',
+        claimedAt: setup.clock.nowUtc(),
+      );
+
+      final lost = await setup.ledger.heartbeat(config, acquired.claims);
+
+      expect(lost, ['stolen']);
+      expect(setup.source.rows[index].claimedBy, 'DESKTOP-2');
+    });
+
+    test('reports a claim whose row disappeared', () async {
+      final setup = build([row('gone')]);
+      final acquired = await setup.ledger.acquire(config);
+      setup.source.rows.clear();
+
+      final lost = await setup.ledger.heartbeat(config, acquired.claims);
+
+      expect(lost, ['gone']);
     });
   });
 

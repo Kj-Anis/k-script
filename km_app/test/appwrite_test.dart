@@ -235,4 +235,30 @@ void main() {
       expect(fresh.isStale(now, const Duration(hours: 4)), isFalse);
     });
   });
+
+  group('realtime', () {
+    test('builds the WebSocket url the SDK builds', () {
+      expect(
+        config.realtimeUri.toString(),
+        'wss://cloud.appwrite.io/v1/realtime?project=proj',
+      );
+      expect(
+        config.copyWith(endpoint: 'http://localhost:8080').realtimeUri
+            .toString(),
+        'ws://localhost:8080/v1/realtime?project=proj',
+      );
+    });
+
+    test('listens on the whole table, not one row', () {
+      expect(
+        config.realtimeChannel,
+        'tablesdb.main.tables.github_accounts.rows',
+      );
+    });
+
+    test('builds the transaction paths the claim uses', () {
+      expect(config.transactionsPath, '/tablesdb/transactions');
+      expect(config.transactionPath('tx1'), '/tablesdb/transactions/tx1');
+    });
+  });
 }

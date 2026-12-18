@@ -35,6 +35,9 @@ class AppSettings {
     this.source = AccountSourceKind.tokenFile,
     this.machineName = '',
     this.fleetStaleHours = 4,
+    this.liveUpdates = false,
+    this.fleetEmail = '',
+    this.fleetPassword = '',
     this.config = const PipelineConfig(),
     this.appwrite = const AppwriteConfig(),
   });
@@ -57,6 +60,23 @@ class AppSettings {
   /// A claim older than this many hours is treated as abandoned.
   final int fleetStaleHours;
 
+  /// Subscribe to Appwrite Realtime, so a claim or a release made on another PC
+  /// shows up here without pressing Fetch.
+  final bool liveUpdates;
+
+  /// The Appwrite user that may read the fleet table. Realtime needs a user
+  /// session — the API key cannot subscribe — so KM logs in as this read-only
+  /// user and listens with its cookie.
+  final String fleetEmail;
+  final String fleetPassword;
+
+  /// True when the realtime connection has everything it needs.
+  bool get liveReady =>
+      liveUpdates &&
+      appwrite.isConfigured &&
+      fleetEmail.trim().isNotEmpty &&
+      fleetPassword.isNotEmpty;
+
   final PipelineConfig config;
   final AppwriteConfig appwrite;
 
@@ -70,6 +90,9 @@ class AppSettings {
     AccountSourceKind? source,
     String? machineName,
     int? fleetStaleHours,
+    bool? liveUpdates,
+    String? fleetEmail,
+    String? fleetPassword,
     PipelineConfig? config,
     AppwriteConfig? appwrite,
   }) {
@@ -83,6 +106,9 @@ class AppSettings {
       source: source ?? this.source,
       machineName: machineName ?? this.machineName,
       fleetStaleHours: fleetStaleHours ?? this.fleetStaleHours,
+      liveUpdates: liveUpdates ?? this.liveUpdates,
+      fleetEmail: fleetEmail ?? this.fleetEmail,
+      fleetPassword: fleetPassword ?? this.fleetPassword,
       config: config ?? this.config,
       appwrite: appwrite ?? this.appwrite,
     );
@@ -98,6 +124,9 @@ class AppSettings {
         'source': source.name,
         'machineName': machineName,
         'fleetStaleHours': fleetStaleHours,
+        'liveUpdates': liveUpdates,
+        'fleetEmail': fleetEmail,
+        'fleetPassword': fleetPassword,
         'config': config.toJson(),
         'appwrite': appwrite.toJson(),
       };
@@ -121,6 +150,9 @@ class AppSettings {
       fleetStaleHours: json['fleetStaleHours'] is num
           ? (json['fleetStaleHours'] as num).toInt().clamp(1, 72)
           : 4,
+      liveUpdates: json['liveUpdates'] == true,
+      fleetEmail: (json['fleetEmail'] ?? '').toString(),
+      fleetPassword: (json['fleetPassword'] ?? '').toString(),
       config: json['config'] is Map
           ? PipelineConfig.fromJson(Map<String, dynamic>.from(json['config'] as Map))
           : const PipelineConfig(),

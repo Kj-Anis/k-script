@@ -202,6 +202,16 @@ class _AccountsViewState extends State<AccountsView> {
                             tone: StatusTone.danger,
                             icon: Icons.block_rounded,
                           ),
+                          if (app.settings.liveUpdates)
+                            StatusChip(
+                              label: app.liveConnected ? 'live' : 'offline',
+                              tone: app.liveConnected
+                                  ? StatusTone.success
+                                  : StatusTone.warning,
+                              icon: app.liveConnected
+                                  ? Icons.bolt_rounded
+                                  : Icons.bolt_outlined,
+                            ),
                         ],
                       ),
                       const SizedBox(height: 8),

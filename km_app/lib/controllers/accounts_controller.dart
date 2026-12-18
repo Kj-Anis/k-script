@@ -10,6 +10,7 @@ import '../core/format.dart';
 import '../models/account.dart';
 import '../models/app_settings.dart';
 import '../models/appwrite_config.dart';
+import '../models/fleet_event.dart';
 import '../models/fleet_row.dart';
 import '../models/fleet_snapshot.dart';
 import '../models/fleet_status.dart';
@@ -125,6 +126,21 @@ class AccountsController extends ChangeNotifier {
       if (!_fleetAllows(account) || quota.accountBlocked(account).isNotEmpty)
         account,
   ];
+
+  /// Apply one Realtime row change to what is on screen.
+  ///
+  /// A claim, a release or a quota write made on another PC shows up here
+  /// without a Fetch; an event that changes nothing (the same values repeated)
+  /// keeps the current snapshot so the table does not rebuild for nothing.
+  void applyFleetEvent(FleetEvent event) {
+    final next = event.applyTo(_fleet);
+    if (identical(next, _fleet)) {
+      return;
+    }
+    _fleet = next;
+    _appwriteAccounts = [for (final row in next.rows) row.toAccount()];
+    notifyListeners();
+  }
 
   void setSource(AccountSourceKind value) {
     if (_source == value) {

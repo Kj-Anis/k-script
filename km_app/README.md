@@ -89,16 +89,19 @@ The rules a run follows:
 1. Read the table and sort the usable rows oldest `lastRunAt` first.
 2. Skip `suspend`, skip `quota = no` until `resetAt` has passed, skip rows
    another PC holds.
-3. Claim with a `PATCH` that writes `status = active`, `claimedBy` and
-   `claimedAt`, then read the row back; a lost race simply means another PC
-   won, so this one moves on to the next account.
+3. Claim through an Appwrite transaction: the claim is staged, then committed.
+   If another PC committed the same row first, the server answers
+   `409 transaction_conflict`, so exactly one PC gets the account and the other
+   moves on to the next one.
 4. Run the claimed accounts (the parallel pool still applies), then give each
    row back: `status = inactive`, `claimedBy` cleared, `quota = no` + `resetAt`
    when GitHub said the budget is gone, `status = suspend` when the token is
    dead.
-5. Re-write `claimedAt` every five minutes during a long run. A claim older
-   than the *stale claim* window (4 h by default, Settings → Fleet identity) is
-   treated as abandoned by a crashed PC and may be taken over.
+5. Re-read the row and re-write `claimedAt` every five minutes during a long
+   run; if another PC owns the row now, the heartbeat reports the loss instead
+   of writing this PC's name over that claim. A claim older than the *stale
+   claim* window (4 h by default, Settings → Fleet identity) is treated as
+   abandoned by a crashed PC and may be taken over.
 
 *Save to token file* copies the free, in-quota fleet accounts into the shared
 JSON so the CLI and the browser GUI see the same list; busy, suspended and
@@ -107,8 +110,56 @@ out-of-quota rows are not copied.
 Each PC needs its own name in *Fleet identity* (empty means the Windows
 computer name). Two machines with the same name cannot tell their claims apart.
 
-The table starts empty. Tokens that only exist locally are added with *Add
-token*: the token is verified against GitHub first, then published as a new row.
+Tokens that only exist locally are added with *Add token*: the token is
+verified against GitHub first, then published as a new row.
+
+### Why one account cannot be used twice
+
+`claimedBy` is not an advisory label, it is the result of a compare-and-set:
+
+* Two PCs that both see a row as `inactive` stage their claim in their own
+  Appwrite transaction and then commit. The first commit applies, the second is
+  answered with `409 transaction_conflict`; the loser returns nothing from
+  `FleetSource.claimRow` and the ledger picks the next candidate.
+* On a server without the transactions API the claim falls back to
+  "write, then read back", which is what earlier versions did.
+* A PC that crashes mid-run leaves `status = active` behind. The next PC takes
+  the row over only after the stale window, and only then.
+* Every claim is given back in a `finally` when the run ends, so an account is
+  never held past its run.
+
+`test/fleet_claim_test.dart` starts a local stand-in for the TablesDB API and
+runs two claims concurrently: it asserts one winner, one `null`, one applied
+write and a rolled-back loser.
+
+### Live updates (Realtime)
+
+With *Settings → Fleet identity → Live updates* on, KM subscribes to
+`tablesdb.<db>.tables.<table>.rows` over Appwrite Realtime, so a claim, a
+release or a quota write made on another PC appears without pressing *Fetch*.
+
+Realtime refuses API keys ("We currently are not offering access to realtime
+with Server SDKs and an API key"), so the socket is opened with a user session:
+KM logs in as a read-only fleet user and passes that cookie on the WebSocket
+handshake. The email and password live in Settings (`fleetEmail`,
+`fleetPassword`). Reads and writes still use the API key; the user only reads.
+
+The table must grant that user read access, and row-level security must be off
+so rows created later inherit it:
+
+```
+rowSecurity: false
+permissions: ["read(\"user:km-fleet-2\")"]
+```
+
+Nothing else may read the table: there is no `any`/`users` role, so the tokens
+stay behind the API key and that one account.
+
+`lib/services/fleet_realtime.dart` speaks the protocol directly over
+`dart:io` (`connected` → `subscribe` → `event`), reconnects with a doubling
+delay and stops cleanly; `lib/models/fleet_event.dart` turns a frame into a row
+change and folds it into the snapshot on screen. A repeat event that carries the
+same values is ignored, so a heartbeat does not rebuild the table.
 
 Tokens are never printed: every log line and label goes through
 `maskToken()`.
@@ -122,8 +173,9 @@ lib/
   models/        one class (or enum) per file: Account, Codespace, states,
                  PipelineConfig, RunProgress, AccountRoundRow, AppwriteConfig…
   services/      GitHubApi (CodespacesApi), SystemGhRunner, TLS trust,
-                 QuotaStore, TokenStore, AppwriteSource (TablesDB rows),
-                 FleetLedger (claim/release/quota policy), Pipeline,
+                 QuotaStore, TokenStore, AppwriteSource (TablesDB rows,
+                 transactional claim), FleetLedger (claim/release/quota
+                 policy), FleetRealtime (WebSocket) + AppwriteSession, Pipeline,
                  DeployRunner, RoundRunner, SettingsStore, gh locator
   controllers/   AppController (composition root), AccountsController,
                  RunController, LogsController — all ChangeNotifier
@@ -152,6 +204,19 @@ verified.
 A quota block is written with `until = 1st of next month`; when the date has
 passed the block is cleared in memory on the next lookup, exactly like
 `load_quota_state()` / `account_blocked()`.
+
+## Check the live fleet by hand
+
+`tool/live_check.dart` runs the real path once against the project in
+`settings.json`: it reads the table, opens Realtime, claims one row through a
+transaction, waits for the claim and the release event, then re-reads the row.
+
+```powershell
+dart run tool/live_check.dart
+```
+
+It needs *Live updates* on with the fleet login filled in, and it is not part of
+`flutter test` (that run never touches the network).
 
 ## Requirements
 

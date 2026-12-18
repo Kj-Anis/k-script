@@ -34,6 +34,7 @@ class _SettingsViewState extends State<SettingsView> {
   bool _debug = false;
   bool _noStop = false;
   bool _refresh = false;
+  bool _live = false;
   String? _error;
   bool _saving = false;
 
@@ -44,6 +45,8 @@ class _SettingsViewState extends State<SettingsView> {
     'caBundle',
     'machineName',
     'fleetStaleHours',
+    'fleetEmail',
+    'fleetPassword',
     'repo',
     'codespaceName',
     'machine',
@@ -81,6 +84,7 @@ class _SettingsViewState extends State<SettingsView> {
     _debug = config.debug;
     _noStop = config.noStop;
     _refresh = config.refresh;
+    _live = _initial.liveUpdates;
 
     final values = <String, String>{
       'tokenFile': _initial.tokenFile ?? '',
@@ -89,6 +93,8 @@ class _SettingsViewState extends State<SettingsView> {
       'caBundle': _initial.caBundle ?? '',
       'machineName': _initial.machineName,
       'fleetStaleHours': '${_initial.fleetStaleHours}',
+      'fleetEmail': _initial.fleetEmail,
+      'fleetPassword': _initial.fleetPassword,
       'repo': config.repo,
       'codespaceName': config.codespaceName ?? '',
       'machine': config.machine ?? '',
@@ -201,6 +207,9 @@ class _SettingsViewState extends State<SettingsView> {
         source: _source,
         machineName: _text('machineName'),
         fleetStaleHours: _int('fleetStaleHours', 4).clamp(1, 72),
+        liveUpdates: _live,
+        fleetEmail: _text('fleetEmail'),
+        fleetPassword: _text('fleetPassword'),
         config: config,
       ),
     );
@@ -247,6 +256,8 @@ class _SettingsViewState extends State<SettingsView> {
     final config = app.settings.config;
     _fields['machineName']!.text = app.settings.machineName;
     _fields['fleetStaleHours']!.text = '${app.settings.fleetStaleHours}';
+    _fields['fleetEmail']!.text = app.settings.fleetEmail;
+    _fields['fleetPassword']!.text = app.settings.fleetPassword;
     _fields['repo']!.text = config.repo;
     _fields['codespaceName']!.text = config.codespaceName ?? '';
     _fields['machine']!.text = config.machine ?? '';
@@ -275,6 +286,7 @@ class _SettingsViewState extends State<SettingsView> {
       _debug = config.debug;
       _noStop = config.noStop;
       _refresh = config.refresh;
+      _live = app.settings.liveUpdates;
     });
   }
 
@@ -461,6 +473,35 @@ class _SettingsViewState extends State<SettingsView> {
                     digits: true,
                     hint: '4',
                     helper: 'A claim older than this may be taken over',
+                  ),
+                ]),
+                const SizedBox(height: 10),
+                SwitchListTile(
+                  contentPadding: EdgeInsets.zero,
+                  value: _live,
+                  onChanged: (value) => setState(() => _live = value),
+                  title: const Text('Live updates (Realtime)'),
+                  subtitle: const Text(
+                    'Watch the shared table over a WebSocket, so a claim or a '
+                    'release made on another PC shows up here without Fetch. '
+                    'Realtime needs a user session, so KM logs in as the '
+                    'read-only fleet account below; reads and writes still use '
+                    'the API key.',
+                  ),
+                ),
+                const SizedBox(height: 8),
+                _row([
+                  _field(
+                    'fleetEmail',
+                    'Fleet account e-mail',
+                    hint: 'km-fleet@example.com',
+                    helper: 'The Appwrite user that may read the table',
+                  ),
+                  _field(
+                    'fleetPassword',
+                    'Fleet account password',
+                    helper: 'Stored in settings.json, like the API key',
+                    obscure: true,
                   ),
                 ]),
               ],
@@ -652,10 +693,12 @@ class _SettingsViewState extends State<SettingsView> {
     String? hint,
     String? helper,
     bool digits = false,
+    bool obscure = false,
   }) {
     return TextField(
       controller: _fields[key],
       keyboardType: digits ? TextInputType.number : TextInputType.text,
+      obscureText: obscure,
       inputFormatters: digits ? [FilteringTextInputFormatter.digitsOnly] : null,
       style: const TextStyle(fontFamily: 'Consolas', fontSize: 13),
       decoration: InputDecoration(

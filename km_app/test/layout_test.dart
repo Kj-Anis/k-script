@@ -32,7 +32,7 @@ import 'support/fakes.dart';
 
 /// A read-only fleet table for the layout tests: one row per fleet state, so
 /// every status and quota chip is rendered.
-class StaticFleetSource implements FleetSource {
+class StaticFleetSource extends FleetSource {
   StaticFleetSource(this.rows);
 
   final List<FleetRow> rows;

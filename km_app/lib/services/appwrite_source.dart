@@ -18,7 +18,7 @@ import 'fleet_source.dart';
 import 'tls_service.dart';
 
 /// Everything Appwrite needs, in the shape the server returns.
-class AppwriteSource implements FleetSource {
+class AppwriteSource extends FleetSource {
   AppwriteSource({required this.tls});
 
   final TlsService tls;
@@ -99,6 +99,84 @@ class AppwriteSource implements FleetSource {
     );
     return mapRow(body, null) ??
         FleetRow(id: rowId ?? '', login: '', token: '');
+  }
+
+  /// Claim a row through an Appwrite transaction.
+  ///
+  /// Two PCs that both think a row is free stage their claim in separate
+  /// transactions; both see 200, but the first `commit` wins and the second is
+  /// answered with `409 transaction_conflict`. That is the compare-and-set the
+  /// fleet needs: the loser returns null and moves to the next account instead
+  /// of running a token somebody else is already using.
+  ///
+  /// A server without the transactions API falls back to write-and-read-back.
+  @override
+  Future<FleetRow?> claimRow(
+    AppwriteConfig config,
+    String id,
+    Map<String, dynamic> data,
+    String machine,
+  ) async {
+    final String transaction;
+    try {
+      transaction = (await _request(
+        config,
+        'POST',
+        config.transactionsPath,
+        payload: const <String, dynamic>{},
+      ))['\$id']?.toString() ??
+          '';
+    } on ApiError catch (error) {
+      if (error.status == 404 || error.status == 405 || error.status == 501) {
+        return super.claimRow(config, id, data, machine);
+      }
+      rethrow;
+    }
+    if (transaction.isEmpty) {
+      return super.claimRow(config, id, data, machine);
+    }
+
+    try {
+      await _request(
+        config,
+        'PATCH',
+        config.rowPath(id),
+        payload: {'transactionId': transaction, 'data': data},
+      );
+      await _request(
+        config,
+        'PATCH',
+        config.transactionPath(transaction),
+        payload: const {'commit': true},
+      );
+    } on ApiError catch (error) {
+      await _rollback(config, transaction);
+      if (error.status == 409) {
+        return null;
+      }
+      rethrow;
+    }
+
+    final fresh = await getRow(config, id);
+    if (fresh == null || fresh.claimedBy != machine) {
+      return null;
+    }
+    return fresh;
+  }
+
+  /// Best effort: a transaction that was never committed expires on its own
+  /// after a few minutes, and Appwrite answers 400 when it is already gone.
+  Future<void> _rollback(AppwriteConfig config, String transaction) async {
+    try {
+      await _request(
+        config,
+        'PATCH',
+        config.transactionPath(transaction),
+        payload: const {'rollback': true},
+      );
+    } on Object {
+      // Nothing to do: the conflict already decided the outcome.
+    }
   }
 
   /// One HTTP round trip. Non-2xx becomes an [ApiError] carrying Appwrite's

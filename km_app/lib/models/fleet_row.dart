@@ -65,6 +65,20 @@ class FleetRow {
 
   bool get isFree => status == FleetStatus.inactive && hasToken;
 
+  /// True when both rows carry exactly the same values. Used to skip a rebuild
+  /// when Realtime pushes a heartbeat that changed nothing.
+  bool sameAs(FleetRow other) =>
+      id == other.id &&
+      login == other.login &&
+      token == other.token &&
+      status == other.status &&
+      quotaAvailable == other.quotaAvailable &&
+      resetAt == other.resetAt &&
+      claimedBy == other.claimedBy &&
+      claimedAt == other.claimedAt &&
+      lastRunAt == other.lastRunAt &&
+      lastResult == other.lastResult;
+
   /// The pipeline / accounts table view of this row.
   Account toAccount() => Account(
     key: login.isEmpty ? id : login,

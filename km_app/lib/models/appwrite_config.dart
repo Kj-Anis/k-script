@@ -61,6 +61,14 @@ class AppwriteConfig {
       '/tablesdb/${Uri.encodeComponent(databaseId.trim())}'
       '/tables/${Uri.encodeComponent(collectionId.trim())}/rows';
 
+  /// `POST /tablesdb/transactions` starts a transaction; PATCH with
+  /// `{"commit": true}` applies it and answers 409 when another transaction
+  /// touched the same row first.
+  String get transactionsPath => '/tablesdb/transactions';
+
+  String transactionPath(String id) =>
+      '$transactionsPath/${Uri.encodeComponent(id)}';
+
   /// `GET .../rows` with the JSON-object queries this Appwrite build accepts
   /// (`limit(5)` in the old string form is rejected with a syntax error).
   String rowsPath({int offset = 0, int? limit, String? status}) {
@@ -92,6 +100,21 @@ class AppwriteConfig {
       '/tablesdb/${Uri.encodeComponent(databaseId.trim())}'
       '/tables/${Uri.encodeComponent(collectionId.trim())}'
       '/rows/${Uri.encodeComponent(id)}';
+
+  /// `wss://host/v1/realtime?project=<id>` — the endpoint every Appwrite SDK
+  /// builds, with the HTTP scheme turned into the WebSocket one.
+  Uri get realtimeUri {
+    final base = Uri.parse(normalizedEndpoint);
+    return base.replace(
+      scheme: base.scheme == 'https' ? 'wss' : 'ws',
+      path: '${base.path}/realtime',
+      queryParameters: {'project': projectId.trim()},
+    );
+  }
+
+  /// The Realtime channel for the whole table: `tablesdb.<db>.tables.<t>.rows`.
+  String get realtimeChannel =>
+      'tablesdb.${databaseId.trim()}.tables.${collectionId.trim()}.rows';
 
   List<String> validate() {
     final errors = <String>[];

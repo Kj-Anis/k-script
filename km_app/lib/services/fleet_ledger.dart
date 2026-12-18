@@ -4,8 +4,9 @@
 /// Rules, in one place:
 ///  * a row is usable only while `status = inactive` and its quota is not used
 ///    up (or `resetAt`, the 1st of the next month, has passed);
-///  * claiming writes `status = active`, `claimedBy`, `claimedAt` and reads the
-///    row back, so two PCs racing still leave exactly one winner in practice;
+///  * claiming goes through [FleetSource.claimRow]: the write is staged in an
+///    Appwrite transaction and committed, so of two PCs racing for one account
+///    exactly one wins and the other is told to pick the next one;
 ///  * releasing writes `status = inactive` again — `suspend` when GitHub no
 ///    longer accepts the token;
 ///  * a claim older than [staleAfter] is abandoned (the PC crashed) and is
@@ -133,6 +134,10 @@ class FleetLedger {
 
   /// Re-assert a claim (called on a timer during a long run). Returns the ids
   /// another instance now owns, so the caller can warn.
+  ///
+  /// The row is read first: if another PC took the account over while this one
+  /// looked crashed, the heartbeat must report the loss instead of writing its
+  /// own name back over that claim.
   Future<List<String>> heartbeat(
     AppwriteConfig config,
     List<FleetClaim> claims,
@@ -141,12 +146,17 @@ class FleetLedger {
     final now = clock.nowUtc();
     for (final claim in claims) {
       try {
+        final current = await source.getRow(config, claim.id);
+        if (current == null || current.claimedBy != machine) {
+          lost.add(claim.key);
+          continue;
+        }
         await source.updateRow(config, claim.id, {
           FleetColumns.claimedBy: machine,
           FleetColumns.claimedAt: isoStamp(now),
         });
         final fresh = await source.getRow(config, claim.id);
-        if (fresh != null && fresh.claimedBy != machine) {
+        if (fresh == null || fresh.claimedBy != machine) {
           lost.add(claim.key);
         }
       } on Object catch (error) {
@@ -255,12 +265,13 @@ class FleetLedger {
   Future<FleetRow?> _claim(AppwriteConfig config, FleetRow row) async {
     final now = clock.nowUtc();
     try {
-      await source.updateRow(config, row.id, row.claimPayload(machine, now));
-      final fresh = await source.getRow(config, row.id);
+      final fresh = await source.claimRow(
+        config,
+        row.id,
+        row.claimPayload(machine, now),
+        machine,
+      );
       if (fresh == null) {
-        return null;
-      }
-      if (fresh.claimedBy != machine) {
         return null;
       }
       log('fleet: claimed ${row.login}');

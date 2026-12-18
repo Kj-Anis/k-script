@@ -16,12 +16,15 @@ import '../models/app_settings.dart';
 import '../models/appwrite_config.dart';
 import '../models/fleet_acquisition.dart';
 import '../models/fleet_claim.dart';
+import '../models/fleet_event.dart';
 import '../models/fleet_outcome.dart';
 import '../models/pipeline_config.dart';
 import '../models/run_mode.dart';
 import '../models/token_check.dart';
+import '../services/appwrite_session.dart';
 import '../services/appwrite_source.dart';
 import '../services/fleet_ledger.dart';
+import '../services/fleet_realtime.dart';
 import '../services/gh_locator.dart';
 import '../services/github_api.dart';
 import '../services/quota_store.dart';
@@ -57,7 +60,12 @@ class AppController extends ChangeNotifier {
   String resolvedStateDir = '';
   String? resolvedGhPath;
 
+  /// True while the Realtime socket is up, so the accounts page can show it.
+  bool liveConnected = false;
+
   Timer? _heartbeat;
+  FleetRealtime? _realtime;
+  StreamSubscription<FleetEvent>? _liveSubscription;
 
   /// The name written into `claimedBy`: the host name unless the user typed
   /// one in Settings. Every PC that runs KM needs a different value.
@@ -95,6 +103,7 @@ class AppController extends ChangeNotifier {
           settings.appwrite.isConfigured) {
         logs.info('fleet: reading the Appwrite table as $machineName ...');
         await accounts.fetchAppwrite(settings.appwrite);
+        _startLive();
       }
     } on Object catch (error) {
       startupError = '$error';
@@ -102,6 +111,64 @@ class AppController extends ChangeNotifier {
       initialized = true;
       notifyListeners();
     }
+  }
+
+  /// Subscribe to Appwrite Realtime, so a claim or a release made on another PC
+  /// appears here without a fetch. Restarted whenever the connection settings,
+  /// the fleet login or the toggle change.
+  void _startLive() {
+    _stopLive();
+    if (!settings.liveUpdates ||
+        settings.source != AccountSourceKind.appwrite) {
+      return;
+    }
+    if (!settings.liveReady) {
+      if (settings.appwrite.isConfigured) {
+        logs.warning(
+          'live: updates are on but the fleet login is empty (Settings, '
+          'Fleet identity).',
+        );
+      }
+      return;
+    }
+    final realtime = FleetRealtime(
+      config: settings.appwrite,
+      session: AppwriteSession(tls: tls),
+      email: settings.fleetEmail.trim(),
+      password: settings.fleetPassword,
+      log: logs.add,
+      onState: (connected) {
+        liveConnected = connected;
+        notifyListeners();
+      },
+    );
+    _realtime = realtime;
+    _liveSubscription = realtime.events.listen(accounts.applyFleetEvent);
+    realtime.start();
+    logs.info(
+      'live: listening to ${settings.appwrite.realtimeChannel} as '
+      '${settings.fleetEmail.trim()}',
+    );
+  }
+
+  void _stopLive() {
+    final subscription = _liveSubscription;
+    _liveSubscription = null;
+    unawaited(subscription?.cancel());
+    final realtime = _realtime;
+    _realtime = null;
+    liveConnected = false;
+    if (realtime != null) {
+      unawaited(realtime.stop());
+      logs.info('live: stopped');
+    }
+  }
+
+  @override
+  void dispose() {
+    _stopLive();
+    _heartbeat?.cancel();
+    super.dispose();
   }
 
   void _resolvePaths() {
@@ -166,6 +233,10 @@ class AppController extends ChangeNotifier {
     final sourceChanged = next.source != settings.source;
     final machineChanged = next.machineName != settings.machineName;
     final staleChanged = next.fleetStaleHours != settings.fleetStaleHours;
+    final liveChanged =
+        next.liveUpdates != settings.liveUpdates ||
+        next.fleetEmail != settings.fleetEmail ||
+        next.fleetPassword != settings.fleetPassword;
 
     settings = next;
     await settingsStore.save(next);
@@ -196,6 +267,9 @@ class AppController extends ChangeNotifier {
         next.source == AccountSourceKind.appwrite &&
         next.appwrite.isConfigured) {
       unawaited(accounts.fetchAppwrite(next.appwrite));
+    }
+    if (liveChanged || appwriteChanged || tlsChanged || sourceChanged) {
+      _startLive();
     }
     notifyListeners();
   }

@@ -28,4 +28,25 @@ abstract class FleetSource {
     Map<String, dynamic> data, {
     String? rowId,
   });
+
+  /// Claim one row for [machine]: write [data] and return the row as stored
+  /// when this instance still owns it, or null when another KM instance won.
+  ///
+  /// The default is "write, then read back", which is enough for a test double
+  /// that runs one call at a time. [AppwriteSource] overrides it with a
+  /// transaction, so on the real table the loser of a race is told by the
+  /// server instead of having to notice afterwards.
+  Future<FleetRow?> claimRow(
+    AppwriteConfig config,
+    String id,
+    Map<String, dynamic> data,
+    String machine,
+  ) async {
+    await updateRow(config, id, data);
+    final fresh = await getRow(config, id);
+    if (fresh == null || fresh.claimedBy != machine) {
+      return null;
+    }
+    return fresh;
+  }
 }
