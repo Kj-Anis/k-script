@@ -133,6 +133,23 @@ void main() {
     );
   });
 
+  test('a token GitHub rejects during the round is flagged suspended',
+      () async {
+    final log = <String>[];
+    final api = FakeApi(current: codespace(state: 'Shutdown'))
+      ..startError = const ApiError(401, '/start', 'Bad credentials');
+
+    final outcome = await runner(api: api, gh: FakeGh(), log: log)
+        .checkAccount(scheduled());
+
+    expect(outcome.suspended, isTrue);
+    expect(outcome.quota, isFalse);
+    expect(outcome.failures, 0);
+    expect(outcome.next, isNull);
+    expect(log.any((line) => line.contains('no longer accepts the token')),
+        isTrue);
+  });
+
   test('refresh leaves a running session alone', () async {
     final api = FakeApi(current: codespace());
 

@@ -20,6 +20,7 @@ class AccountRoundRow {
     this.readErrors = 0,
     this.left = 0,
     this.quota = '',
+    this.suspended = false,
     this.next,
     this.error = '',
     this.endless = true,
@@ -38,12 +39,18 @@ class AccountRoundRow {
   int readErrors;
   int left;
   String quota;
+
+  /// GitHub rejected the token during the round; the row is parked.
+  bool suspended;
   DateTime? next;
   String error;
   bool endless;
 
   /// The `result` column, ported from `_round_result()`.
   String get result {
+    if (suspended) {
+      return 'suspended, dropped';
+    }
     if (quota.isNotEmpty) {
       return 'quota used up, dropped';
     }
@@ -93,6 +100,9 @@ class AccountRoundRow {
     left += outcome.left;
     if (outcome.quota) {
       quota = 'used up';
+    }
+    if (outcome.suspended) {
+      suspended = true;
     }
     if (outcome.error.isNotEmpty) {
       error = outcome.error;

@@ -618,6 +618,19 @@ class RunController extends ChangeNotifier {
 
   void _mergeRow(AccountRoundRow row) {
     _rows[row.key] = row;
+    final claim = _claims[row.key];
+    if (claim != null) {
+      if (row.suspended) {
+        _reportClaim(claim.account, FleetOutcome.suspended, detail: row.error);
+      } else if (row.quota == 'used up') {
+        final until = quota.accountBlocked(claim.account);
+        _reportClaim(
+          claim.account,
+          FleetOutcome.quota,
+          detail: until.isEmpty ? '' : 'until $until',
+        );
+      }
+    }
     notifyListeners();
   }
 

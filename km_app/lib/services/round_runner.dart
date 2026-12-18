@@ -18,6 +18,7 @@ import '../models/codespace.dart';
 import '../models/codespace_state.dart';
 import '../models/outcome.dart';
 import '../models/pipeline_config.dart';
+import '../models/pipeline_result.dart';
 import '../models/round_row.dart';
 import '../models/scheduled_check.dart';
 import 'codespace_api.dart';
@@ -54,6 +55,14 @@ class RoundRunner {
 
   Duration get _restTime =>
       Duration(milliseconds: (config.stopBreakMinutes * 60000).round());
+
+  /// True when GitHub rejected the token (401, or a 403 that says suspended /
+  /// blocked), the same rule the deploy pass uses.
+  bool _tokenDead(Object error) => PipelineResult(
+    ok: false,
+    error: '$error',
+    status: error is ApiError ? error.status : 0,
+  ).suspended;
 
   // -------------------------------------------------------------------------
   // Recycle: the endless session-hour round
@@ -283,6 +292,13 @@ class RoundRunner {
               rt.log('deployed again: ${outcome.codespace}; no entry time, '
                   'dropped from the round.');
             }
+          } else if (result.suspended) {
+            outcome
+              ..ok = false
+              ..suspended = true
+              ..error = result.error;
+            rt.log('$name: GitHub no longer accepts the token; dropped from '
+                'the round.');
           } else {
             outcome.failures += 1;
             outcome.ok = false;
@@ -303,6 +319,15 @@ class RoundRunner {
         } on CancelledException {
           rethrow;
         } on Object catch (error) {
+          if (_tokenDead(error)) {
+            outcome
+              ..ok = false
+              ..suspended = true
+              ..error = '$error';
+            rt.log('$name: GitHub no longer accepts the token; dropped from '
+                'the round.');
+            break;
+          }
           rt.log('deploying $name again failed: $error');
           outcome.failures += 1;
           outcome.error = '$error';
@@ -358,6 +383,13 @@ class RoundRunner {
         if (result.codespace.isNotEmpty) {
           outcome.codespace = result.codespace;
         }
+      } else if (result.suspended) {
+        outcome
+          ..ok = false
+          ..suspended = true
+          ..error = result.error;
+        rt.log('$name: GitHub no longer accepts the token; dropped from the '
+            'round.');
       } else {
         outcome
           ..ok = false
@@ -376,11 +408,20 @@ class RoundRunner {
     } on CancelledException {
       rethrow;
     } on Object catch (error) {
-      rt.log('refresh of $name failed: $error');
-      outcome
-        ..ok = false
-        ..failures = 1
-        ..error = '$error';
+      if (_tokenDead(error)) {
+        outcome
+          ..ok = false
+          ..suspended = true
+          ..error = '$error';
+        rt.log('$name: GitHub no longer accepts the token; dropped from the '
+            'round.');
+      } else {
+        rt.log('refresh of $name failed: $error');
+        outcome
+          ..ok = false
+          ..failures = 1
+          ..error = '$error';
+      }
     }
     return outcome;
   }

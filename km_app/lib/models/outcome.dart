@@ -16,6 +16,7 @@ class CheckOutcome {
     this.skipped = false,
     this.readError = false,
     this.quota = false,
+    this.suspended = false,
     this.left = 0,
     this.error = '',
   }) : codespace = codespace ?? name;
@@ -31,6 +32,9 @@ class CheckOutcome {
   bool skipped;
   bool readError;
   bool quota;
+
+  /// GitHub no longer accepts the token: the account is parked, not retried.
+  bool suspended;
   int left;
   String error;
 }
