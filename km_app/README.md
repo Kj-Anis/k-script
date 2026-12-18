@@ -20,6 +20,29 @@ flutter build windows --release
 .\build\windows\x64\runner\Release\km_app.exe
 ```
 
+### Release build with the fleet connection embedded
+
+Create `secrets.json` next to `pubspec.yaml` (copy `secrets.example.json`
+and fill in the key and fleet login; it is git-ignored and must never be
+committed) and build with:
+
+```powershell
+flutter build windows --release --dart-define-from-file=secrets.json
+```
+
+The Appwrite project, API key and Realtime login are then compiled into
+`km_app.exe` (`lib/core/fleet_defaults.dart`). A PC that gets the `Release`
+folder and has no `settings.json` starts straight on the shared table with
+live updates on; its computer name is used as `claimedBy` automatically.
+A saved `settings.json` still wins field by field, so any PC can be pointed at
+another project or key from the Settings page.
+
+The API key and fleet password are readable inside any copy of the exe, and
+the API key can read and write every token row, so the `Release` folder is
+for the operator's PCs only and must not be shared publicly. Without the
+`--dart-define-from-file` flag the build embeds nothing and needs the key in
+Settings, as before.
+
 Tests analyse and exercise the pipeline without GitHub, without `gh` and
 without waiting:
 

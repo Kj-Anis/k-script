@@ -1,33 +1,39 @@
 /// Load and save the user's settings.
+///
+/// Missing pieces fall back to [FleetDefaults.embedded], the connection the
+/// release build was compiled with, so a fresh PC works out of the box.
 library;
 
 import 'dart:convert';
 import 'dart:io';
 
+import '../core/fleet_defaults.dart';
 import '../models/app_settings.dart';
 
 class SettingsStore {
-  SettingsStore({required this.file});
+  SettingsStore({required this.file, this.defaults = FleetDefaults.embedded});
 
   final File file;
+  final FleetDefaults defaults;
 
   Future<AppSettings> load() async {
     try {
       if (!await file.exists()) {
-        return const AppSettings();
+        return defaults.fresh();
       }
       final text = await file.readAsString();
       final data = jsonDecode(text);
       if (data is Map<String, dynamic>) {
-        return AppSettings.fromJson(data);
+        return defaults.fill(AppSettings.fromJson(data));
       }
       if (data is Map) {
-        return AppSettings.fromJson(Map<String, dynamic>.from(data));
+        return defaults.fill(AppSettings.fromJson(Map<String, dynamic>.from(data)));
       }
     } on Object {
-      // A corrupt settings file must not stop the app; defaults are safe.
+      // A corrupt settings file must not stop the app; the build defaults are
+      // still valid.
     }
-    return const AppSettings();
+    return defaults.fresh();
   }
 
   Future<void> save(AppSettings settings) async {
