@@ -1,4 +1,8 @@
-/// A selectable, auto-scrolling log console.
+/// A selectable, auto-scrolling log console with a visible scrollbar.
+///
+/// Following the tail only holds while the view is at the bottom: scrolling up
+/// to read an earlier line stops the auto-jump until the user scrolls back
+/// down or presses "Latest" (or turns Follow back on in the Logs page).
 library;
 
 import 'package:flutter/material.dart';
@@ -30,22 +34,60 @@ class LogConsole extends StatefulWidget {
 
 class _LogConsoleState extends State<LogConsole> {
   final ScrollController _scroll = ScrollController();
+  bool _atBottom = true;
+  bool _lastFollow = true;
+
+  @override
+  void initState() {
+    super.initState();
+    _lastFollow = widget.logs.autoScroll;
+    _scroll.addListener(_onScroll);
+  }
 
   @override
   void dispose() {
+    _scroll.removeListener(_onScroll);
     _scroll.dispose();
     super.dispose();
   }
 
-  void _keepAtBottom() {
-    if (!widget.logs.autoScroll) {
+  void _onScroll() {
+    if (!_scroll.hasClients) {
+      return;
+    }
+    final position = _scroll.position;
+    final atBottom = position.pixels >= position.maxScrollExtent - 24;
+    if (atBottom != _atBottom) {
+      setState(() => _atBottom = atBottom);
+    }
+  }
+
+  void _jumpToLatest() {
+    if (_scroll.hasClients) {
+      _scroll.jumpTo(_scroll.position.maxScrollExtent);
+    }
+    if (!_atBottom) {
+      setState(() => _atBottom = true);
+    }
+  }
+
+  void _keepAtBottom(bool follow) {
+    if (follow && !_lastFollow) {
+      // Follow was turned back on: snap to the end.
+      _atBottom = true;
+    }
+    _lastFollow = follow;
+    if (!follow || !_atBottom) {
       return;
     }
     WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (!_scroll.hasClients) {
+      if (!mounted || !_scroll.hasClients) {
         return;
       }
-      _scroll.jumpTo(_scroll.position.maxScrollExtent);
+      final position = _scroll.position;
+      if ((position.maxScrollExtent - position.pixels).abs() > 0.5) {
+        _scroll.jumpTo(position.maxScrollExtent);
+      }
     });
   }
 
@@ -72,7 +114,7 @@ class _LogConsoleState extends State<LogConsole> {
         if (widget.tail != null && entries.length > widget.tail!) {
           entries = entries.sublist(entries.length - widget.tail!);
         }
-        _keepAtBottom();
+        _keepAtBottom(logs.autoScroll);
 
         return Container(
           height: widget.height,
@@ -96,55 +138,87 @@ class _LogConsoleState extends State<LogConsole> {
                     ),
                   ),
                 )
-              : SelectionArea(
-                  child: ListView.builder(
-                    controller: _scroll,
-                    padding: const EdgeInsets.symmetric(
-                      horizontal: 14,
-                      vertical: 12,
-                    ),
-                    itemCount: entries.length,
-                    itemBuilder: (context, index) {
-                      final entry = entries[index];
-                      return Padding(
-                        padding: EdgeInsets.only(
-                          bottom: widget.compact ? 3 : 4,
-                        ),
-                        child: Text.rich(
-                          TextSpan(
-                            children: [
-                              TextSpan(
-                                text: '${entry.timeLabel}  ',
-                                style: TextStyle(
-                                  color: scheme.onSurfaceVariant
-                                      .withValues(alpha: 0.55),
+              : Stack(
+                  children: [
+                    Positioned.fill(
+                      child: Scrollbar(
+                        controller: _scroll,
+                        thumbVisibility: true,
+                        interactive: true,
+                        thickness: 8,
+                        radius: const Radius.circular(8),
+                        child: SelectionArea(
+                          child: ListView.builder(
+                            controller: _scroll,
+                            primary: false,
+                            padding: const EdgeInsets.fromLTRB(14, 12, 22, 12),
+                            itemCount: entries.length,
+                            itemBuilder: (context, index) {
+                              final entry = entries[index];
+                              return Padding(
+                                padding: EdgeInsets.only(
+                                  bottom: widget.compact ? 3 : 4,
                                 ),
-                              ),
-                              if ((entry.account ?? '').isNotEmpty)
-                                TextSpan(
-                                  text: '[${entry.account}] ',
+                                child: Text.rich(
+                                  TextSpan(
+                                    children: [
+                                      TextSpan(
+                                        text: '${entry.timeLabel}  ',
+                                        style: TextStyle(
+                                          color: scheme.onSurfaceVariant
+                                              .withValues(alpha: 0.55),
+                                        ),
+                                      ),
+                                      if ((entry.account ?? '').isNotEmpty)
+                                        TextSpan(
+                                          text: '[${entry.account}] ',
+                                          style: TextStyle(
+                                            color: scheme.primary
+                                                .withValues(alpha: 0.85),
+                                          ),
+                                        ),
+                                      TextSpan(
+                                        text: entry.message,
+                                        style: TextStyle(
+                                          color: _color(context, entry.level),
+                                        ),
+                                      ),
+                                    ],
+                                  ),
                                   style: TextStyle(
-                                    color: scheme.primary
-                                        .withValues(alpha: 0.85),
+                                    fontFamily: 'Consolas',
+                                    fontSize: widget.compact ? 12.0 : 12.6,
+                                    height: 1.45,
                                   ),
                                 ),
-                              TextSpan(
-                                text: entry.message,
-                                style: TextStyle(
-                                  color: _color(context, entry.level),
-                                ),
-                              ),
-                            ],
-                          ),
-                          style: TextStyle(
-                            fontFamily: 'Consolas',
-                            fontSize: widget.compact ? 12.0 : 12.6,
-                            height: 1.45,
+                              );
+                            },
                           ),
                         ),
-                      );
-                    },
-                  ),
+                      ),
+                    ),
+                    if (!_atBottom)
+                      Positioned(
+                        right: 16,
+                        bottom: 12,
+                        child: FilledButton.tonalIcon(
+                          onPressed: _jumpToLatest,
+                          icon: const Icon(
+                            Icons.arrow_downward_rounded,
+                            size: 16,
+                          ),
+                          label: const Text('Latest'),
+                          style: FilledButton.styleFrom(
+                            padding: const EdgeInsets.symmetric(
+                              horizontal: 12,
+                              vertical: 8,
+                            ),
+                            minimumSize: const Size(0, 34),
+                            tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                          ),
+                        ),
+                      ),
+                  ],
                 ),
         );
       },
