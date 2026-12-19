@@ -32,11 +32,17 @@ class FleetLedger {
     required this.log,
     required this.machine,
     this.staleAfter = const Duration(hours: 4),
+    this.claimWorkers = 6,
   });
 
   final FleetSource source;
   final Clock clock;
   final LogSink log;
+
+  /// How many claim transactions may be in flight at once. The transaction
+  /// compare-and-set still gives exactly one winner per row; parallel workers
+  /// only shorten the scan when hundreds of rows are claimed.
+  final int claimWorkers;
 
   /// Written into `claimedBy`; one name per PC, so a restart recognises its own
   /// rows and the other machines can tell who holds what. Mutable so renaming
@@ -64,73 +70,93 @@ class FleetLedger {
   }) async {
     final page = await source.fetch(config);
     final now = clock.nowUtc();
-    final claims = <FleetClaim>[];
     final warnings = [...page.warnings];
     var outOfQuota = 0;
     var takenByOthers = 0;
     final candidates = [...page.rows]..sort(_oldestFirst);
+    final claimed = <({int order, FleetClaim claim})>[];
+    final workers = claimWorkers < 1 ? 1 : claimWorkers;
+    var next = 0;
+    var inFlight = 0;
 
-    for (final candidate in candidates) {
-      if (limit > 0 && claims.length >= limit) {
-        break;
-      }
-      if (heldIds.contains(candidate.id)) {
-        continue;
-      }
-      if (candidate.status == FleetStatus.suspended) {
-        continue;
-      }
-      if (!candidate.hasToken) {
-        continue;
-      }
+    bool limitReached() => limit > 0 && claimed.length + inFlight >= limit;
 
-      if (candidate.status == FleetStatus.active &&
-          candidate.claimedBy != machine &&
-          !candidate.isStale(now, staleAfter)) {
-        takenByOthers += 1;
-        continue;
-      }
-      if (candidate.status == FleetStatus.active) {
-        final who = candidate.claimedBy.isEmpty
-            ? 'nobody'
-            : candidate.claimedBy;
-        final why = candidate.claimedBy == machine
-            ? 'this PC left it behind'
-            : 'the claim from $who is stale';
-        log('fleet: reclaiming ${candidate.login} ($why)');
-      }
-
-      if (!candidate.quotaUsableAt(now)) {
-        outOfQuota += 1;
-        continue;
-      }
-
-      var row = candidate;
-      if (!row.quotaAvailable) {
-        // The monthly reset has passed: put the row back to quota = yes first,
-        // so the table shows the truth even if claiming below fails.
-        try {
-          row = await source.updateRow(config, row.id, {
-            FleetColumns.quota: 'yes',
-            FleetColumns.resetAt: null,
-          });
-          log('fleet: ${row.login} is usable again after the monthly reset');
-        } on Object catch (error) {
-          warnings.add(
-            '${candidate.login}: could not clear the old quota: $error',
-          );
-          row = candidate.copyWith(quotaAvailable: true, clearReset: true);
+    Future<void> worker() async {
+      while (true) {
+        if (limitReached()) {
+          return;
         }
-      }
+        if (next >= candidates.length) {
+          return;
+        }
+        final order = next++;
+        final candidate = candidates[order];
+        if (heldIds.contains(candidate.id)) {
+          continue;
+        }
+        if (candidate.status == FleetStatus.suspended) {
+          continue;
+        }
+        if (!candidate.hasToken) {
+          continue;
+        }
 
-      final claimed = await _claim(config, row);
-      if (claimed == null) {
-        takenByOthers += 1;
-        log('fleet: ${row.login} was taken by another KM instance.');
-        continue;
+        if (candidate.status == FleetStatus.active &&
+            candidate.claimedBy != machine &&
+            !candidate.isStale(now, staleAfter)) {
+          takenByOthers += 1;
+          continue;
+        }
+        if (candidate.status == FleetStatus.active) {
+          final who = candidate.claimedBy.isEmpty
+              ? 'nobody'
+              : candidate.claimedBy;
+          final why = candidate.claimedBy == machine
+              ? 'this PC left it behind'
+              : 'the claim from $who is stale';
+          log('fleet: reclaiming ${candidate.login} ($why)');
+        }
+
+        if (!candidate.quotaUsableAt(now)) {
+          outOfQuota += 1;
+          continue;
+        }
+
+        // Reserve a slot before any await; a lost race frees it again and this
+        // worker goes on to the next candidate.
+        inFlight += 1;
+        var row = candidate;
+        if (!row.quotaAvailable) {
+          // The monthly reset has passed: put the row back to quota = yes
+          // first, so the table shows the truth even if claiming below fails.
+          try {
+            row = await source.updateRow(config, row.id, {
+              FleetColumns.quota: 'yes',
+              FleetColumns.resetAt: null,
+            });
+            log('fleet: ${row.login} is usable again after the monthly reset');
+          } on Object catch (error) {
+            warnings.add(
+              '${candidate.login}: could not clear the old quota: $error',
+            );
+            row = candidate.copyWith(quotaAvailable: true, clearReset: true);
+          }
+        }
+
+        final claimedRow = await _claim(config, row);
+        inFlight -= 1;
+        if (claimedRow == null) {
+          takenByOthers += 1;
+          log('fleet: ${row.login} was taken by another KM instance.');
+          continue;
+        }
+        claimed.add((order: order, claim: FleetClaim(row: claimedRow)));
       }
-      claims.add(FleetClaim(row: claimed));
     }
+
+    await Future.wait([for (var i = 0; i < workers; i++) worker()]);
+    claimed.sort((a, b) => a.order.compareTo(b.order));
+    final claims = [for (final entry in claimed) entry.claim];
 
     return FleetAcquisition(
       claims: claims,

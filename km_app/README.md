@@ -125,7 +125,10 @@ Both sources feed the same run:
   `X-Appwrite-Response-Format: 1.8.0`; without it this Appwrite build answers
   the rows route with 404. The endpoint, project, key, database and table id are
   configured in *Appwrite settings*; reading is paginated at 100 rows per
-  request and the mapping skips rows without a token.
+  request, the later pages are fetched in parallel (up to 6 at a time), and
+  claim transactions run through a bounded pool of 6 workers. That is Dart
+  async concurrency, not OS threads: the work is network I/O, so a single
+  isolate keeps many requests in flight without isolates.
 
 ## The fleet table
 

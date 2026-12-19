@@ -29,20 +29,59 @@ class AppwriteSource extends FleetSource {
     if (errors.isNotEmpty) {
       throw PipelineException(errors.first);
     }
+    final first = await _request(
+      config,
+      'GET',
+      config.rowsPath(offset: 0, status: status),
+    );
+    final total = _int(first['total']);
+    final firstChunk = _rowsOf(first);
+    final chunks = <List<Map<String, dynamic>>>[firstChunk];
+
+    // A full first page with more rows to come: fetch the remaining pages in
+    // parallel (bounded) instead of one round trip after another.
+    if (firstChunk.length >= config.pageSize && firstChunk.length < total) {
+      final pageCount = ((total + config.pageSize - 1) ~/ config.pageSize)
+          .clamp(1, 50);
+      final pageOffsets = <int>[
+        for (var page = 1; page < pageCount; page++) page * config.pageSize,
+      ];
+      final pages = <int, List<Map<String, dynamic>>>{};
+      var next = 0;
+      Future<void> worker() async {
+        while (true) {
+          final index = next++;
+          if (index >= pageOffsets.length) {
+            return;
+          }
+          final offset = pageOffsets[index];
+          final data = await _request(
+            config,
+            'GET',
+            config.rowsPath(offset: offset, status: status),
+          );
+          pages[index] = _rowsOf(data);
+        }
+      }
+
+      final workers = pageOffsets.length < 6 ? pageOffsets.length : 6;
+      await Future.wait([for (var i = 0; i < workers; i++) worker()]);
+      for (var index = 0; index < pageOffsets.length; index++) {
+        final chunk = pages[index] ?? const <Map<String, dynamic>>[];
+        chunks.add(chunk);
+        if (chunk.isEmpty || chunk.length < config.pageSize) {
+          break;
+        }
+      }
+    }
+
     final rows = <FleetRow>[];
     final warnings = <String>[];
     final seen = <String>{};
-    var offset = 0;
-    var total = 0;
-
-    for (var page = 0; page < 50; page++) {
-      final data = await _request(
-        config,
-        'GET',
-        config.rowsPath(offset: offset, status: status),
-      );
-      total = _int(data['total']);
-      final chunk = _rowsOf(data);
+    for (final chunk in chunks) {
+      if (chunk.isEmpty) {
+        break;
+      }
       for (final item in chunk) {
         final row = mapRow(item, warnings);
         if (row == null) {
@@ -52,8 +91,7 @@ class AppwriteSource extends FleetSource {
           rows.add(row);
         }
       }
-      offset += chunk.length;
-      if (chunk.isEmpty || chunk.length < config.pageSize || offset >= total) {
+      if (chunk.length < config.pageSize) {
         break;
       }
     }

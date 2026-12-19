@@ -14,6 +14,34 @@ import 'package:km_app/services/fleet_ledger.dart';
 import 'support/fakes.dart';
 import 'support/memory_fleet_source.dart';
 
+/// A table whose claim writes take a moment, so overlapping workers show up
+/// in [peak]. Used to prove the claim pool is actually parallel.
+class SlowFleetSource extends MemoryFleetSource {
+  SlowFleetSource(super.rows);
+
+  int active = 0;
+  int peak = 0;
+
+  @override
+  Future<FleetRow?> claimRow(
+    AppwriteConfig config,
+    String id,
+    Map<String, dynamic> data,
+    String machine,
+  ) async {
+    active += 1;
+    if (active > peak) {
+      peak = active;
+    }
+    try {
+      await Future<void>.delayed(const Duration(milliseconds: 25));
+      return await super.claimRow(config, id, data, machine);
+    } finally {
+      active -= 1;
+    }
+  }
+}
+
 const config = AppwriteConfig(
   endpoint: 'https://cloud.appwrite.io/v1',
   projectId: 'proj',
@@ -148,6 +176,30 @@ void main() {
 
       expect(result.claims.map((claim) => claim.key), ['a', 'b', 'c']);
       expect(result.outOfQuota, 1);
+    });
+
+    test('claims run in parallel with a bounded worker pool', () async {
+      final source = SlowFleetSource([
+        for (var i = 0; i < 12; i++) row('r${i.toString().padLeft(2, '0')}'),
+      ]);
+      final ledger = FleetLedger(
+        source: source,
+        clock: FakeClock(),
+        log: (_) {},
+        machine: 'DESKTOP-1',
+        claimWorkers: 4,
+      );
+
+      final result = await ledger.acquire(config, limit: 6);
+
+      expect(result.claims, hasLength(6));
+      expect(source.peak, greaterThan(1), reason: 'claims overlap in flight');
+      expect(source.peak, lessThanOrEqualTo(4), reason: 'bounded pool');
+      expect(
+        result.claims.map((claim) => claim.key),
+        ['r00', 'r01', 'r02', 'r03', 'r04', 'r05'],
+        reason: 'result order stays the scan order',
+      );
     });
 
     test('held rows are skipped and do not use up the limit', () async {
