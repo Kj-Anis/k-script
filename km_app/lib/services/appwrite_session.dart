@@ -68,14 +68,14 @@ class AppwriteSession {
           response.headers[HttpHeaders.setCookieHeader],
           config.projectId,
         );
-      } on HandshakeException {
+      } on HandshakeException catch (error) {
         if (tls.nextSource()) {
           continue;
         }
         throw ApiError(
           0,
           uri.path,
-          'TLS verification failed for the Appwrite endpoint',
+          'TLS verification failed for the Appwrite endpoint: ${error.message}',
         );
       } on SocketException catch (error) {
         throw ApiError(0, uri.path, error.message);

@@ -24,6 +24,7 @@ import '../core/runtime.dart';
 import '../models/appwrite_config.dart';
 import '../models/fleet_event.dart';
 import 'appwrite_session.dart';
+import 'tls_service.dart';
 
 /// One WebSocket, as far as this file cares: frames in, frames out.
 abstract class RealtimeSocket {
@@ -39,9 +40,10 @@ typedef RealtimeConnector = Future<RealtimeSocket> Function(
 
 /// The real thing, over `dart:io`.
 class WebSocketRealtimeSocket implements RealtimeSocket {
-  WebSocketRealtimeSocket(this._socket);
+  WebSocketRealtimeSocket(this._socket, [this._client]);
 
   final WebSocket _socket;
+  final HttpClient? _client;
 
   @override
   late final Stream<String> messages = _socket
@@ -52,7 +54,13 @@ class WebSocketRealtimeSocket implements RealtimeSocket {
   void send(String frame) => _socket.add(frame);
 
   @override
-  Future<void> close() => _socket.close();
+  Future<void> close() async {
+    try {
+      await _socket.close();
+    } finally {
+      _client?.close(force: true);
+    }
+  }
 }
 
 class FleetRealtime {
@@ -66,7 +74,9 @@ class FleetRealtime {
     this.onState,
     this.retryDelay = const Duration(seconds: 5),
     this.maxRetryDelay = const Duration(seconds: 60),
-  }) : _connector = connector ?? _connect;
+  }) : _connector =
+           connector ??
+           ((uri, headers) => _connect(uri, headers, session.tls));
 
   final AppwriteConfig config;
   final AppwriteSession session;
@@ -238,9 +248,22 @@ class FleetRealtime {
   static Future<RealtimeSocket> _connect(
     Uri uri,
     Map<String, String> headers,
+    TlsService tls,
   ) async {
-    final socket = await WebSocket.connect(uri.toString(), headers: headers);
-    return WebSocketRealtimeSocket(socket);
+    // Use the same trust context as the REST calls (platform store + bundled
+    // Appwrite CA chain) instead of WebSocket.connect's default client.
+    final client = tls.createClient(timeout: const Duration(seconds: 30));
+    try {
+      final socket = await WebSocket.connect(
+        uri.toString(),
+        headers: headers,
+        customClient: client,
+      );
+      return WebSocketRealtimeSocket(socket, client);
+    } on Object {
+      client.close(force: true);
+      rethrow;
+    }
   }
 
   static Map<String, dynamic>? _decode(String frame) {

@@ -6,7 +6,10 @@
 /// handshake moves to the next trust source once instead of failing the run.
 library;
 
+import 'dart:convert';
 import 'dart:io';
+
+import '../core/fleet_ca.dart';
 
 /// One place certificates can come from. `pemPath == null` is the platform store.
 class TrustSource {
@@ -105,7 +108,7 @@ class TlsService {
       final source = list[_index];
       try {
         final context = source.isSystemStore
-            ? SecurityContext(withTrustedRoots: true)
+            ? _systemStoreContext()
             : (SecurityContext(withTrustedRoots: false)
               ..setTrustedCertificates(source.pemPath!));
         _context = context;
@@ -117,9 +120,22 @@ class TlsService {
       }
     }
     _index = (list.length - 1).clamp(0, list.length);
-    _context = SecurityContext(withTrustedRoots: true);
+    _context = _systemStoreContext();
     _contextLabel = 'the system store';
     return _context!;
+  }
+
+  /// The platform store plus the public Appwrite CA chain shipped in the app.
+  /// A trimmed Windows Server image can lack the Starfield root, which would
+  /// otherwise fail every Appwrite request with a TLS verification error.
+  SecurityContext _systemStoreContext() {
+    final context = SecurityContext(withTrustedRoots: true);
+    try {
+      context.setTrustedCertificatesBytes(utf8.encode(fleetCaPem));
+    } on Object {
+      // Never let an embedded extra break the platform store.
+    }
+    return context;
   }
 
   /// Move to the next source after a verification failure.
