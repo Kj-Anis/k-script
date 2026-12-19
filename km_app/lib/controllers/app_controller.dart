@@ -219,7 +219,7 @@ class AppController extends ChangeNotifier {
     run.onFleetChanged = () {
       unawaited(fetchAppwrite());
     };
-    run.onClaimsAcquired = _scheduleFleetRelease;
+    run.onAccountStarted = _scheduleAccountRelease;
     resolvedGhPath = GhLocator.locate(explicit: settings.ghPath);
   }
 
@@ -386,19 +386,19 @@ class AppController extends ChangeNotifier {
       return error;
     }
     if (claims.isNotEmpty) {
-      await _scheduleFleetRelease(claims);
       _watchFleet();
     }
     return error;
   }
 
-  /// Ask the existing Appwrite function to queue a 70-minute server-side
-  /// release for these claims, so rows go back to inactive even if KM is closed.
-  /// Best effort: the local cycle release still runs if the call fails.
-  Future<void> _scheduleFleetRelease(List<FleetClaim> claims) async {
-    if (claims.isEmpty) {
-      return;
-    }
+  /// Queue the server-side 70-minute auto-release for one account whose
+  /// codespace has just been entered. The timer starts from [enteredAt] (the
+  /// codespace start), not from the earlier batch claim, and the claim stamp
+  /// lets the server skip a row that was released and re-claimed meanwhile.
+  Future<void> _scheduleAccountRelease(
+    FleetClaim claim,
+    DateTime enteredAt,
+  ) async {
     if (settings.source != AccountSourceKind.appwrite ||
         !settings.appwrite.isConfigured) {
       return;
@@ -407,8 +407,8 @@ class AppController extends ChangeNotifier {
     final password = settings.fleetPassword;
     if (email.isEmpty || password.isEmpty) {
       logs.warning(
-        'fleet: server auto-release not scheduled (the fleet account login '
-        'is empty in Settings).',
+        'fleet: server auto-release for ${claim.key} not scheduled (the fleet '
+        'account login is empty in Settings).',
       );
       return;
     }
@@ -418,14 +418,18 @@ class AppController extends ChangeNotifier {
         email: email,
         password: password,
         machine: machineName,
-        claims: claims,
+        claims: [claim],
+        startedAt: {claim.id: enteredAt},
       );
       logs.info(
-        'fleet: server auto-release scheduled for '
-        '${plural(claims.length, 'account')} at ${response['scheduledAt']}',
+        'fleet: server auto-release for ${claim.key} scheduled at '
+        '${response['scheduledAt']}',
       );
     } on Object catch (error) {
-      logs.warning('fleet: could not schedule the server auto-release: $error');
+      logs.warning(
+        'fleet: could not schedule the server auto-release for ${claim.key}: '
+        '$error',
+      );
     }
   }
 

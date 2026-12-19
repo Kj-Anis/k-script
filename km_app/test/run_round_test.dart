@@ -11,6 +11,7 @@ import 'package:km_app/controllers/run_controller.dart';
 import 'package:km_app/core/clock.dart';
 import 'package:km_app/core/errors.dart';
 import 'package:km_app/models/appwrite_config.dart';
+import 'package:km_app/models/fleet_claim.dart';
 import 'package:km_app/models/fleet_row.dart';
 import 'package:km_app/models/fleet_status.dart';
 import 'package:km_app/models/gap.dart';
@@ -55,6 +56,8 @@ Future<({
   List<FleetRow> rows, {
   required FakeApi api,
   PipelineConfig? pipeline,
+  Future<void> Function(FleetClaim claim, DateTime enteredAt)?
+  onAccountStarted,
 }) async {
   final clock = FakeClock();
   final source = MemoryFleetSource(rows);
@@ -82,6 +85,7 @@ Future<({
   run.fleet = ledger;
   run.fleetConfig = () => config;
   run.ghRunnerFactory = (_, _) => FakeGh();
+  run.onAccountStarted = onAccountStarted;
 
   final error = await run.start(
     mode: RunMode.deploy,
@@ -135,6 +139,28 @@ void main() {
     expect(stored.claimedAt, isNull);
     expect(stored.quotaAvailable, isTrue);
     expect(stored.lastResult, contains('session cycle complete'));
+  });
+
+  test('schedules the server release when each codespace is entered',
+      () async {
+    final calls = <String>[];
+    final api = FakeApi(current: codespace(name: 'cs1', idle: 30));
+    final setup = await startCycle(
+      dir,
+      [
+        FleetRow(id: 'a', login: 'a', token: 'ghp_a'),
+        FleetRow(id: 'b', login: 'b', token: 'ghp_b'),
+      ],
+      api: api,
+      onAccountStarted: (claim, enteredAt) async {
+        calls.add('${claim.id}@${enteredAt.toIso8601String()}');
+      },
+    );
+    await setup.run.finished;
+
+    expect(calls, hasLength(2));
+    expect(calls.any((item) => item.startsWith('a@')), isTrue);
+    expect(calls.any((item) => item.startsWith('b@')), isTrue);
   });
 
   test('loops: 2 releases the first cycle and rescans for the next', () async {

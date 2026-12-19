@@ -62,9 +62,10 @@ class RunController extends ChangeNotifier {
   /// refresh its snapshot.
   void Function()? onFleetChanged;
 
-  /// Called after a top-up claims more rows so the server-side auto-release
-  /// timer can be queued for them too.
-  Future<void> Function(List<FleetClaim> claims)? onClaimsAcquired;
+  /// Called when one account's codespace has been entered, so the server-side
+  /// 70-minute auto-release can be queued starting from that moment.
+  Future<void> Function(FleetClaim claim, DateTime enteredAt)?
+  onAccountStarted;
 
   /// Builds the `gh` runner; tests substitute a fake.
   GhRunner Function(String executable, CancellationToken cancellation)?
@@ -658,11 +659,6 @@ class RunController extends ChangeNotifier {
       '${ledger.machine}${extras.isEmpty ? '' : ' (${extras.join(', ')})'} '
       'for the next cycle (${held.length + added.length} in this run).',
     );
-    try {
-      await onClaimsAcquired?.call(added);
-    } on Object catch (error) {
-      logs.warning('fleet: could not schedule the server auto-release: $error');
-    }
     _progress = _progress.copyWith(total: selected.length);
     onFleetChanged?.call();
     notifyListeners();
@@ -716,6 +712,19 @@ class RunController extends ChangeNotifier {
         row.next = result.enteredAt!.add(Duration(
           milliseconds: (config.stopDelayMinutes * 60000).round(),
         ));
+        final claim = _claims[account.key];
+        final started = onAccountStarted;
+        if (claim != null && started != null && !_released.contains(claim.id)) {
+          final enteredAt = result.enteredAt!;
+          unawaited(
+            started(claim, enteredAt).catchError((Object error) {
+              logs.warning(
+                'fleet: could not schedule the server auto-release for '
+                '${account.label}: $error',
+              );
+            }),
+          );
+        }
       }
     } else if (result.suspended) {
       _suspended.add(account.key);

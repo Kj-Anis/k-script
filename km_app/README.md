@@ -156,17 +156,19 @@ The rules a run follows:
    If another PC committed the same row first, the server answers
    `409 transaction_conflict`, so exactly one PC gets the account and the other
    moves on to the next one.
-4. Run the claimed accounts (the parallel pool still applies), then give each
-   row back: `status = inactive`, `claimedBy` cleared, `quota = no` + `resetAt`
-   when GitHub said the budget is gone, `status = suspend` when the token is
-   dead.
-   When the run loops again (`--loops` 0 or more than 1), it re-reads the
-   table after each pass and claims rows that became free in the meantime —
-   for example a token uploaded while the loop was running — up to the
-   account limit counted over the claims it still holds (`heldIds` keeps its
-   own rows out of the scan). With nothing new free it just repeats the
-   accounts it already has. The run holds these extra claims like the first
-   ones: heartbeat keeps them fresh and the `finally` releases them all.
+4. Deploy the claimed accounts (the parallel pool still applies). Each
+   account runs its own session-hour cycle: at `stopDelayMinutes` (60 min from
+   when its codespace was entered) it is stopped, rests `stopBreakMinutes`
+   (10 min), then its claim is released back to `status = inactive` with
+   `claimedBy` cleared and quota kept (`lastResult: session cycle complete`).
+   Quota exhaustion writes `quota = no` + `resetAt` (1st of next month)
+   immediately; a dead token becomes `status = suspend`.
+   With `loops = 1` the Run ends after that cycle (press Run again to scan and
+   claim afresh); `loops = 0` (endless) or `>1` starts the next cycle by
+   scanning the table again and claiming up to the account limit. The optional
+   `keepaliveMinutes` touches each codespace during the deploy pass and during
+   the session hour so GitHub's default 30-minute idle timeout stays untouched
+   but never stops it early.
 5. Re-read the row and re-write `claimedAt` every five minutes during a long
    run; if another PC owns the row now, the heartbeat reports the loss instead
    of writing this PC's name over that claim. A claim older than the *stale
@@ -195,25 +197,36 @@ verified against GitHub first, then published as a new row.
   "write, then read back", which is what earlier versions did.
 * A PC that crashes mid-run leaves `status = active` behind. The next PC takes
   the row over only after the stale window, and only then.
-* Every claim is given back in a `finally` when the run ends, so an account is
-  never held past its run.
+* Every claim is given back after its session-hour cycle and in a `finally`
+  when the run ends, so an account is never held past its cycle/run.
 
-### Server-side 70-minute auto-release
+### Server-side 70-minute auto-release (per account, from codespace start)
 
-The KM app also asks the existing Appwrite function `wallet-actions` to queue
-the release, so an active row goes back to `inactive` even if KM is closed or
-crashed. Right after a claim batch (and after a loop top-up) KM logs in as the
-fleet user (`AppwriteSession`) and calls the function's
-`schedule-fleet-release` action with `{ machine, rows: [{id, startedAt}],
-delayMinutes: 70 }`; the API key has no `functions.*` scope, but the function
-is executable by signed-in users. The function uses its own `executions.write`
-scope to schedule one `verify-tokens` execution 70 minutes later. That execution
-releases only rows that are still `active`, still `claimedBy` the same machine
-and still on the same claim (`lastRunAt` matches `startedAt`; the heartbeat
-refreshes `claimedAt` but not `lastRunAt`). The source lives in
-`G:\AndroidStudioProjects\GitToken\functions\wallet-actions` and
-`...\verify-tokens`; both functions stay in place, with one new action and one
-new scheduled mode.
+Each account gets its **own** timer started when its codespace is entered, so
+an active row goes back to `inactive` 70 minutes later even if KM is closed or
+crashed. When `DeployRunner` reports an account as entered (`result.ok` with
+`enteredAt`), `RunController` calls `AppController._scheduleAccountRelease`,
+which logs in as the fleet user (`AppwriteSession`) and calls the existing
+`wallet-actions` function's `schedule-fleet-release` action with:
+
+```
+{ action: "schedule-fleet-release",
+  machine: "kj-anis",
+  rows: [{ id: "login", claimStamp: "<row lastRunAt>", startedAt: "<enteredAt>" }],
+  delayMinutes: 70 }
+```
+
+The API key has no `functions.*` scope, but the function is executable by
+signed-in users. `wallet-actions` uses its own `executions.write` scope to
+schedule one `verify-tokens` execution at `startedAt + 70 min` (rounded up to
+Appwrite's minute precision). That execution releases only rows that are still
+`active`, still `claimedBy` the same machine and still on the same claim
+(`lastRunAt` matches `claimStamp`; the heartbeat refreshes `claimedAt` but not
+`lastRunAt`). The local session-hour cycle releases at the same ~70-minute
+mark, so whichever fires first wins and the other is an idempotent skip. The
+source lives in `G:\AndroidStudioProjects\GitToken\functions\wallet-actions`
+and `...\verify-tokens`; both functions stay in place, with one new action and
+one new scheduled mode.
 
 `test/fleet_claim_test.dart` starts a local stand-in for the TablesDB API and
 runs two claims concurrently: it asserts one winner, one `null`, one applied

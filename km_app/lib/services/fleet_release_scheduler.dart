@@ -28,12 +28,17 @@ class FleetReleaseScheduler {
 
   /// Calls `wallet-actions` (`schedule-fleet-release`) for [claims]; returns
   /// the function response (`executionId`, `scheduledAt`, `rows`).
+  ///
+  /// [startedAt] maps a claim id to the moment its codespace was entered; that
+  /// is what the per-account 70-minute timer counts from. When omitted the
+  /// claim stamp is used (the batch behaviour).
   Future<Map<String, dynamic>> scheduleRelease(
     AppwriteConfig config, {
     required String email,
     required String password,
     required String machine,
     required List<FleetClaim> claims,
+    Map<String, DateTime> startedAt = const {},
     int delayMinutes = 70,
   }) async {
     if (claims.isEmpty) {
@@ -41,9 +46,11 @@ class FleetReleaseScheduler {
     }
     final rows = <Map<String, String>>[];
     for (final claim in claims) {
-      final started = claim.row.lastRunAt ?? claim.row.claimedAt;
+      final stamp = claim.row.lastRunAt ?? claim.row.claimedAt;
+      final started = startedAt[claim.id] ?? stamp;
       rows.add({
         'id': claim.id,
+        'claimStamp': stamp == null ? '' : isoStamp(stamp),
         'startedAt': started == null ? '' : isoStamp(started),
       });
     }

@@ -138,12 +138,14 @@ void main() {
 
   test('logs in as the fleet user and queues the 70 minute release', () async {
     final at = DateTime.utc(2026, 12, 19, 3, 0, 0);
+    final entered = DateTime.utc(2026, 12, 19, 3, 5, 0);
     final result = await scheduler.scheduleRelease(
       fake.config,
       email: 'km-fleet-2@example.com',
       password: 'secret',
       machine: 'kj-anis',
       claims: [claim('a', at), claim('b', at)],
+      startedAt: {'a': entered},
     );
 
     expect(fake.logins, 1);
@@ -156,7 +158,15 @@ void main() {
     final rows = call['rows'] as List;
     expect(rows, hasLength(2));
     expect(rows.first['id'], 'a');
-    expect(rows.first['startedAt'], '2026-12-19T03:00:00.000+00:00');
+    expect(rows.first['claimStamp'], '2026-12-19T03:00:00.000+00:00');
+    expect(rows.first['startedAt'], '2026-12-19T03:05:00.000+00:00');
+    expect(rows[1]['id'], 'b');
+    expect(rows[1]['claimStamp'], '2026-12-19T03:00:00.000+00:00');
+    expect(
+      rows[1]['startedAt'],
+      '2026-12-19T03:00:00.000+00:00',
+      reason: 'no entered time yet: falls back to the claim stamp',
+    );
     expect(result['ok'], isTrue);
     expect(result['scheduledAt'], '2026-12-19T05:10:00.000Z');
   });
