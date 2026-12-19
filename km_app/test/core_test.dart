@@ -161,7 +161,12 @@ void main() {
       );
       expect(
         const PipelineConfig(keepaliveMinutes: 5).validate(),
-        anyElement(contains('keepalive needs "leave running"')),
+        isEmpty,
+        reason: 'keepalive also works during the session-hour cycle',
+      );
+      expect(
+        const PipelineConfig(keepaliveMinutes: 70).validate(),
+        anyElement(contains('keepalive must be shorter than the session hour')),
       );
       expect(
         const PipelineConfig(refresh: true, noStop: true).validate(),

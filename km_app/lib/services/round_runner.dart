@@ -212,6 +212,215 @@ class RoundRunner {
   }
 
   // -------------------------------------------------------------------------
+  // One session-hour cycle: touch, stop, rest, release (no redeploy)
+  // -------------------------------------------------------------------------
+
+  /// One session-hour cycle for a claimed batch.
+  ///
+  /// While a codespace runs its hour it is touched every
+  /// [PipelineConfig.keepaliveMinutes] when that is set, so GitHub's default
+  /// idle timeout (30 min, left untouched) never fires. After
+  /// [PipelineConfig.stopDelayMinutes] the codespace is stopped, then after
+  /// [PipelineConfig.stopBreakMinutes] [onRelease] is called so the caller can
+  /// give the shared row back as inactive. Nothing is redeployed here: the
+  /// next cycle or Run scans the table and claims again.
+  Future<bool> cycle(
+    List<ScheduledCheck> scheduled, {
+    required Future<void> Function(Account account) onRelease,
+  }) async {
+    if (scheduled.isEmpty) {
+      log('no codespace was entered; nothing to cycle.');
+      return true;
+    }
+    final workers = config.parallel < 1 ? 1 : config.parallel;
+    final keepalive = config.keepaliveMinutes > 0
+        ? Duration(milliseconds: (config.keepaliveMinutes * 60000).round())
+        : Duration.zero;
+    final rest = _restTime;
+    final stopDelay = _stopDelay;
+    var sequence = 0;
+    final queue = <_CycleTask>[];
+    final now = runtime.nowUtc();
+    for (final check in scheduled) {
+      final start = check.due.subtract(stopDelay);
+      if (keepalive > Duration.zero) {
+        var when = start.add(keepalive);
+        while (when.isBefore(check.due)) {
+          if (when.isAfter(now)) {
+            queue.add(_CycleTask(when, _CycleKind.touch, check, sequence++));
+          }
+          when = when.add(keepalive);
+        }
+      }
+      queue.add(_CycleTask(check.due, _CycleKind.stop, check, sequence++));
+    }
+    int order(_CycleTask a, _CycleTask b) {
+      final byDue = a.due.compareTo(b.due);
+      if (byDue != 0) {
+        return byDue;
+      }
+      final byKind = a.kind.index.compareTo(b.kind.index);
+      if (byKind != 0) {
+        return byKind;
+      }
+      return a.sequence.compareTo(b.sequence);
+    }
+
+    queue.sort(order);
+    log('session cycle for ${scheduled.length} codespace(s): stop after '
+        '${number(config.stopDelayMinutes)} min, release '
+        '${number(config.stopBreakMinutes)} min later'
+        '${keepalive > Duration.zero ? '; touching every ${number(config.keepaliveMinutes)} min' : ''}.');
+
+    final stats = <String, AccountRoundRow>{};
+    final running = <int, Future<_CycleDone>>{};
+    var taskId = 0;
+    var stopped = 0;
+    var touched = 0;
+    var released = 0;
+    var failures = 0;
+
+    Future<_CycleDone> runTask(int id, _CycleTask task) async {
+      try {
+        if (task.kind == _CycleKind.touch) {
+          await _touch(task.check.account, task.check.codespace);
+          return _CycleDone(id, task, null);
+        }
+        if (task.kind == _CycleKind.stop) {
+          return _CycleDone(id, task, await _stopForCycle(task.check));
+        }
+        await onRelease(task.check.account);
+        return _CycleDone(id, task, null);
+      } on CancelledException {
+        rethrow;
+      } on Object catch (error) {
+        log('${task.check.codespace}: ${task.kind.name} failed: $error');
+        return _CycleDone(
+          id,
+          task,
+          task.kind == _CycleKind.stop
+              ? CheckOutcome(
+                  name: task.check.codespace,
+                  ok: false,
+                  error: '$error',
+                )
+              : null,
+        );
+      }
+    }
+
+    try {
+      while (queue.isNotEmpty || running.isNotEmpty) {
+        var launched = false;
+        while (queue.isNotEmpty && running.length < workers) {
+          final head = queue.first;
+          final clockNow = runtime.nowUtc();
+          if (head.due.isAfter(clockNow)) {
+            final wait = head.due.difference(clockNow);
+            await runtime.sleep(
+              _minDuration(wait, const Duration(milliseconds: 500)),
+            );
+            break;
+          }
+          queue.removeAt(0);
+          final id = taskId++;
+          running[id] = runTask(id, head);
+          launched = true;
+        }
+        if (running.isEmpty) {
+          if (queue.isEmpty) {
+            break;
+          }
+          if (!launched) {
+            await runtime.sleep(const Duration(milliseconds: 50));
+          }
+          continue;
+        }
+        final done = await Future.any(running.values);
+        running.remove(done.id);
+        final task = done.task;
+        final check = task.check;
+        if (task.kind == _CycleKind.touch) {
+          touched += 1;
+        } else if (task.kind == _CycleKind.stop) {
+          final outcome = done.outcome;
+          if (outcome != null) {
+            if (outcome.stops > 0) {
+              stopped += 1;
+            }
+            if (!outcome.ok) {
+              failures += 1;
+            }
+            _merge(stats, check.account, outcome, endless: false);
+          }
+          queue.add(_CycleTask(
+            runtime.nowUtc().add(rest),
+            _CycleKind.release,
+            check,
+            sequence++,
+          ));
+          queue.sort(order);
+        } else {
+          released += 1;
+          log('${check.account.label}: session cycle complete; releasing the '
+              'claim.');
+        }
+      }
+    } finally {
+      log('cycle: $stopped stopped, $touched touched, $released released'
+          '${failures > 0 ? ', $failures failure(s)' : ''}.');
+      _report(stats);
+    }
+    return failures == 0;
+  }
+
+  Future<CheckOutcome> _stopForCycle(ScheduledCheck scheduled) async {
+    final account = scheduled.account;
+    final name = scheduled.codespace;
+    final rt = runtime.withLog((message) => log('${account.label}: $message'));
+    final outcome = CheckOutcome(name: name);
+    try {
+      final settled = await _settle(rt, account, name);
+      final state = settled.$2;
+      final shown =
+          state == CodespaceState.unknown ? CodespaceState.stopped : state;
+      outcome.state = shown;
+      if (state.isAlive) {
+        rt.log('$name is still ${state.label} after '
+            '${number(config.stopDelayMinutes)} min; stopping it for the '
+            'cycle break.');
+        try {
+          await api.stopCodespace(account.token, name);
+          outcome.stops += 1;
+        } on CancelledException {
+          rethrow;
+        } on Object catch (error) {
+          rt.log('could not stop $name: $error');
+          outcome
+            ..ok = false
+            ..error = '$error';
+        }
+      } else {
+        rt.log('$name is ${shown.label}; nothing to stop.');
+      }
+    } on ApiError catch (error) {
+      rt.log('could not read $name: $error');
+      outcome
+        ..ok = false
+        ..readError = true
+        ..error = '$error';
+    } on CancelledException {
+      rethrow;
+    } on Object catch (error) {
+      rt.log('could not check $name: $error');
+      outcome
+        ..ok = false
+        ..error = '$error';
+    }
+    return outcome;
+  }
+
+  // -------------------------------------------------------------------------
   // One check
   // -------------------------------------------------------------------------
 
@@ -493,65 +702,75 @@ class RoundRunner {
       for (final target in targets) {
         runtime.throwIfCancelled();
         final (account, name) = target;
-        final rt = runtime.withLog((message) => log('keepalive: $name: $message'));
-        try {
-          final codespace = await api.getCodespace(account.token, name);
-          if (!codespace.state.isRunning) {
-            rt.log('${codespace.state.label}; starting and deploying again ...');
-            final result = await _pipeline(rt).run(account);
-            rt.log(result.ok ? 'running again' : 'could not restore');
-            continue;
-          }
-
-          final alive = await gh.ssh(
-            account.token,
-            name,
-            'echo alive',
-            timeout: const Duration(seconds: 60),
-          );
-          if (!alive.ok) {
-            rt.log('ssh failed; will retry next tick');
-            continue;
-          }
-
-          final inspect = await gh.ssh(
-            account.token,
-            name,
-            "docker inspect -f '{{.State.Running}}' $defaultContainer "
-            '2>/dev/null || echo missing',
-            timeout: const Duration(seconds: 60),
-          );
-          if (!inspect.stdout.trim().endsWith('true')) {
-            rt.log('container $defaultContainer is not running; restarting '
-                'it ...');
-            await _pipeline(rt).restartContainer(account, name);
-          }
-
-          final miner = await gh.ssh(
-            account.token,
-            name,
-            'docker exec -u root $defaultContainer bash -lc '
-                '${shellQuote("pgrep -x xmrig >/dev/null && echo miner-ok || echo miner-missing")}',
-            timeout: const Duration(seconds: 60),
-          );
-          if (!miner.stdout.contains('miner-ok')) {
-            rt.log('the miner is not running; starting the deploy again');
-            await _pipeline(rt).deployAgain(account, name);
-          }
-          rt.log('touched');
-        } on QuotaBlocked catch (error) {
-          await quota.markBlocked(
-            account.key,
-            error.message,
-            account: account.login,
-          );
-          rt.log('quota-blocked: ${error.message}');
-        } on CancelledException {
-          rethrow;
-        } on Object catch (error) {
-          rt.log('$error');
-        }
+        await _touch(account, name);
       }
+    }
+  }
+
+  /// Touch one codespace now (used by the deploy-pass keepalive timer).
+  Future<void> touchOne(Account account, String codespace) =>
+      _touch(account, codespace);
+
+  /// Touch one codespace: restore it if GitHub stopped it, make sure the
+  /// webtop container and the miner are running, and reset the idle timer.
+  Future<void> _touch(Account account, String name) async {
+    final rt = runtime.withLog((message) => log('keepalive: $name: $message'));
+    try {
+      final codespace = await api.getCodespace(account.token, name);
+      if (!codespace.state.isRunning) {
+        rt.log('${codespace.state.label}; starting and deploying again ...');
+        final result = await _pipeline(rt).run(account);
+        rt.log(result.ok ? 'running again' : 'could not restore');
+        return;
+      }
+
+      final alive = await gh.ssh(
+        account.token,
+        name,
+        'echo alive',
+        timeout: const Duration(seconds: 60),
+      );
+      if (!alive.ok) {
+        rt.log('ssh failed; will retry next tick');
+        return;
+      }
+
+      final inspect = await gh.ssh(
+        account.token,
+        name,
+        "docker inspect -f '{{.State.Running}}' $defaultContainer "
+        '2>/dev/null || echo missing',
+        timeout: const Duration(seconds: 60),
+      );
+      if (!inspect.stdout.trim().endsWith('true')) {
+        rt.log('container $defaultContainer is not running; restarting '
+            'it ...');
+        await _pipeline(rt).restartContainer(account, name);
+      }
+
+      final miner = await gh.ssh(
+        account.token,
+        name,
+        'docker exec -u root $defaultContainer bash -lc '
+            '${shellQuote("pgrep -x xmrig >/dev/null && echo miner-ok || echo miner-missing")}',
+        timeout: const Duration(seconds: 60),
+      );
+      if (!miner.stdout.contains('miner-ok')) {
+        rt.log('the miner is not running; starting the deploy again');
+        await _pipeline(rt).deployAgain(account, name);
+      }
+      rt.log('touched');
+    } on QuotaBlocked catch (error) {
+      await quota.markBlocked(
+        account.key,
+        error.message,
+        account: account.login,
+      );
+      rt.log('quota-blocked: ${error.message}');
+    } on CancelledException {
+      rethrow;
+    } on Object catch (error) {
+      rt.log('$error');
     }
   }
 
@@ -658,4 +877,23 @@ class _RoundDone {
   final int id;
   final ScheduledCheck check;
   final CheckOutcome outcome;
+}
+
+enum _CycleKind { touch, stop, release }
+
+class _CycleTask {
+  const _CycleTask(this.due, this.kind, this.check, this.sequence);
+
+  final DateTime due;
+  final _CycleKind kind;
+  final ScheduledCheck check;
+  final int sequence;
+}
+
+class _CycleDone {
+  const _CycleDone(this.id, this.task, this.outcome);
+
+  final int id;
+  final _CycleTask task;
+  final CheckOutcome? outcome;
 }

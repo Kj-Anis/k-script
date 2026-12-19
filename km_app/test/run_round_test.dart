@@ -1,6 +1,6 @@
-/// What the session-hour round writes back to the shared table: a quota
-/// refusal parks the row until the first of next month and a rejected token
-/// parks it as suspend, instead of holding it active until the run ends.
+/// The deploy cycle writes back to the shared table: after the session hour
+/// and the rest, the claim is released as inactive so the next scan can claim
+/// it again; quota exhaustion and dead tokens are parked immediately.
 library;
 
 import 'dart:io';
@@ -30,48 +30,47 @@ const config = AppwriteConfig(
   collectionId: 'github_accounts',
 );
 
-/// Starts available on the first deploy pass, then stops cleanly and fails
-/// the restart with [failure] when the round tries to start it again.
-class RoundRestartApi extends FakeApi {
-  RoundRestartApi(this.failure)
-    : super(current: codespace(name: 'cs1', idle: 30));
-
-  final Object failure;
-  int startAttempts = 0;
-
-  @override
-  Future<void> stopCodespace(String token, String name) async {
-    calls.add('stop');
-    current = codespace(name: 'cs1', state: 'Shutdown', idle: 30);
-  }
-
-  @override
-  Future<void> startCodespace(String token, String name) async {
-    startAttempts += 1;
-    throw failure;
-  }
-}
+PipelineConfig cycleConfig({int loops = 1, int accountLimit = 2}) =>
+    PipelineConfig(
+      repo: 'o/r',
+      clone: '',
+      stopAfter: StopAfter.codespace,
+      retries: 0,
+      parallel: 1,
+      gap: Gap.zero,
+      noStop: false,
+      loops: loops,
+      accountLimit: accountLimit,
+      stopDelayMinutes: 0,
+      stopBreakMinutes: 0,
+    );
 
 Future<({
   RunController run,
   MemoryFleetSource source,
   LogsController logs,
-  RoundRestartApi api,
-})> startRunWithRound(Directory dir, Object failure) async {
+  FakeApi api,
+})> startCycle(
+  Directory dir,
+  List<FleetRow> rows, {
+  required FakeApi api,
+  PipelineConfig? pipeline,
+}) async {
   final clock = FakeClock();
-  final source = MemoryFleetSource([
-    FleetRow(id: 'a', login: 'a', token: 'ghp_a'),
-  ]);
+  final source = MemoryFleetSource(rows);
   final ledger = FleetLedger(
     source: source,
     clock: clock,
     log: (_) {},
     machine: 'DESKTOP-1',
   );
-  final initial = await ledger.acquire(config, limit: 1);
-  expect(initial.claims, hasLength(1));
+  final p = pipeline ?? cycleConfig(accountLimit: rows.length);
+  final initial = await ledger.acquire(
+    config,
+    limit: p.accountLimit > 0 ? p.accountLimit : rows.length,
+  );
+  expect(initial.claims, isNotEmpty);
 
-  final api = RoundRestartApi(failure);
   final logs = LogsController(clock: clock);
   final run = RunController(
     api: api,
@@ -87,19 +86,7 @@ Future<({
   final error = await run.start(
     mode: RunMode.deploy,
     accounts: initial.claims.map((claim) => claim.account).toList(),
-    config: const PipelineConfig(
-      repo: 'o/r',
-      clone: '',
-      stopAfter: StopAfter.codespace,
-      retries: 0,
-      parallel: 1,
-      gap: Gap.zero,
-      noStop: false,
-      loops: 1,
-      accountLimit: 1,
-      stopDelayMinutes: 0,
-      stopBreakMinutes: 0,
-    ),
+    config: p,
     ghPath: 'gh',
     fleetClaims: initial.claims,
   );
@@ -107,11 +94,21 @@ Future<({
   return (run: run, source: source, logs: logs, api: api);
 }
 
+Future<void> waitUntil(bool Function() check) async {
+  final deadline = DateTime.now().add(const Duration(seconds: 3));
+  while (!check()) {
+    if (DateTime.now().isAfter(deadline)) {
+      fail('timed out waiting for the fleet row');
+    }
+    await Future<void>.delayed(const Duration(milliseconds: 5));
+  }
+}
+
 void main() {
   late Directory dir;
 
   setUp(() async {
-    dir = await Directory.systemTemp.createTemp('km-round-writeback');
+    dir = await Directory.systemTemp.createTemp('km-cycle');
   });
 
   tearDown(() async {
@@ -120,39 +117,94 @@ void main() {
     }
   });
 
-  test('quota exhaustion in the round parks the row until next month',
+  test('a completed session cycle releases the claim back to inactive',
       () async {
-    final setup = await startRunWithRound(
+    final api = FakeApi(current: codespace(name: 'cs1', idle: 30));
+    final setup = await startCycle(
       dir,
-      const ApiError(402, '/start', 'out of monthly'),
+      [FleetRow(id: 'a', login: 'a', token: 'ghp_a')],
+      api: api,
     );
     await setup.run.finished;
 
-    expect(setup.api.startAttempts, 1);
+    expect(setup.logs.text, contains('session cycle complete'));
+    expect(api.calls, contains('stop'));
     final stored = setup.source.rows.single;
     expect(stored.status, FleetStatus.inactive);
+    expect(stored.claimedBy, isEmpty);
+    expect(stored.claimedAt, isNull);
+    expect(stored.quotaAvailable, isTrue);
+    expect(stored.lastResult, contains('session cycle complete'));
+  });
+
+  test('loops: 2 releases the first cycle and rescans for the next', () async {
+    final api = FakeApi(current: codespace(name: 'cs1', idle: 30));
+    final setup = await startCycle(
+      dir,
+      [
+        FleetRow(id: 'a', login: 'a', token: 'ghp_a'),
+        FleetRow(id: 'b', login: 'b', token: 'ghp_b'),
+      ],
+      api: api,
+      pipeline: cycleConfig(loops: 2, accountLimit: 2),
+    );
+    await setup.run.finished;
+
+    expect(setup.logs.text, contains('starting loop 2/2'));
+    expect(
+      setup.logs.text,
+      contains('claimed 2 accounts more as DESKTOP-1 for the next cycle'),
+    );
+    final finds = api.calls.where((call) => call == 'find').length;
+    expect(finds, 4, reason: 'two accounts deployed in each of the two cycles');
+    expect(
+      setup.source.rows.every((row) => row.status == FleetStatus.inactive),
+      isTrue,
+    );
+    expect(setup.source.rows.every((row) => row.claimedBy.isEmpty), isTrue);
+    expect(
+      setup.source.rows.every((row) => row.lastResult.contains('session cycle')),
+      isTrue,
+    );
+  });
+
+  test('quota exhaustion on the deploy pass parks the row until next month',
+      () async {
+    final api = FakeApi()
+      ..createError = const ApiError(402, '/user/codespaces', 'out of monthly');
+    final setup = await startCycle(
+      dir,
+      [FleetRow(id: 'a', login: 'a', token: 'ghp_a')],
+      api: api,
+    );
+    await setup.run.finished;
+
+    await waitUntil(
+      () => setup.source.rows.single.status == FleetStatus.inactive,
+    );
+    final stored = setup.source.rows.single;
     expect(stored.claimedBy, isEmpty);
     expect(stored.quotaAvailable, isFalse);
     expect(stored.resetAt, DateTime.utc(2027, 1, 1));
     expect(stored.lastResult, contains('no quota'));
   });
 
-  test('a token rejected in the round is suspended, not released as done',
+  test('a dead token on the deploy pass is suspended, not released as done',
       () async {
-    final setup = await startRunWithRound(
+    final api = FakeApi()
+      ..createError = const ApiError(401, '/user/codespaces', 'Bad credentials');
+    final setup = await startCycle(
       dir,
-      const ApiError(401, '/start', 'Bad credentials'),
+      [FleetRow(id: 'a', login: 'a', token: 'ghp_a')],
+      api: api,
     );
     await setup.run.finished;
 
-    expect(setup.api.startAttempts, 1, reason: 'no retry for a dead token');
+    await waitUntil(
+      () => setup.source.rows.single.status == FleetStatus.suspended,
+    );
     final stored = setup.source.rows.single;
-    expect(stored.status, FleetStatus.suspended);
     expect(stored.claimedBy, isEmpty);
     expect(stored.lastResult, contains('suspended'));
-    expect(
-      setup.logs.text,
-      contains('no longer accepts the token'),
-    );
   });
 }

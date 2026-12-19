@@ -189,8 +189,10 @@ class PipelineConfig {
     if (keepaliveMinutes < 0) {
       errors.add('keepalive cannot be negative');
     }
-    if (keepaliveMinutes > 0 && !noStop) {
-      errors.add('keepalive needs "leave running" (nothing would keep running otherwise)');
+    if (keepaliveMinutes > 0 &&
+        stopDelayMinutes > 0 &&
+        keepaliveMinutes >= stopDelayMinutes) {
+      errors.add('keepalive must be shorter than the session hour');
     }
     if (refresh && noStop) {
       errors.add('refresh and "leave running" contradict each other');

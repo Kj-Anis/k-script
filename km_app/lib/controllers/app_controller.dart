@@ -25,6 +25,7 @@ import '../services/appwrite_session.dart';
 import '../services/appwrite_source.dart';
 import '../services/fleet_ledger.dart';
 import '../services/fleet_realtime.dart';
+import '../services/fleet_release_scheduler.dart';
 import '../services/gh_locator.dart';
 import '../services/github_api.dart';
 import '../services/quota_store.dart';
@@ -49,6 +50,7 @@ class AppController extends ChangeNotifier {
   late TokenStore tokenStore;
   late QuotaStore quota;
   late AppwriteSource appwrite;
+  late FleetReleaseScheduler releaseScheduler;
   late FleetLedger fleet;
   late HttpWebProbe probe;
   late AccountsController accounts;
@@ -189,6 +191,7 @@ class AppController extends ChangeNotifier {
     tokenStore = TokenStore(file: File(resolvedTokenFile), clock: clock);
     quota = QuotaStore.inDirectory(resolvedStateDir, clock);
     appwrite = AppwriteSource(tls: tls);
+    releaseScheduler = FleetReleaseScheduler(tls: tls);
     fleet = FleetLedger(
       source: appwrite,
       clock: clock,
@@ -216,6 +219,7 @@ class AppController extends ChangeNotifier {
     run.onFleetChanged = () {
       unawaited(fetchAppwrite());
     };
+    run.onClaimsAcquired = _scheduleFleetRelease;
     resolvedGhPath = GhLocator.locate(explicit: settings.ghPath);
   }
 
@@ -382,9 +386,47 @@ class AppController extends ChangeNotifier {
       return error;
     }
     if (claims.isNotEmpty) {
+      await _scheduleFleetRelease(claims);
       _watchFleet();
     }
     return error;
+  }
+
+  /// Ask the existing Appwrite function to queue a 70-minute server-side
+  /// release for these claims, so rows go back to inactive even if KM is closed.
+  /// Best effort: the local cycle release still runs if the call fails.
+  Future<void> _scheduleFleetRelease(List<FleetClaim> claims) async {
+    if (claims.isEmpty) {
+      return;
+    }
+    if (settings.source != AccountSourceKind.appwrite ||
+        !settings.appwrite.isConfigured) {
+      return;
+    }
+    final email = settings.fleetEmail.trim();
+    final password = settings.fleetPassword;
+    if (email.isEmpty || password.isEmpty) {
+      logs.warning(
+        'fleet: server auto-release not scheduled (the fleet account login '
+        'is empty in Settings).',
+      );
+      return;
+    }
+    try {
+      final response = await releaseScheduler.scheduleRelease(
+        settings.appwrite,
+        email: email,
+        password: password,
+        machine: machineName,
+        claims: claims,
+      );
+      logs.info(
+        'fleet: server auto-release scheduled for '
+        '${plural(claims.length, 'account')} at ${response['scheduledAt']}',
+      );
+    } on Object catch (error) {
+      logs.warning('fleet: could not schedule the server auto-release: $error');
+    }
   }
 
   /// Keep the claims fresh during a long run so another PC does not treat this

@@ -617,8 +617,12 @@ class _SettingsViewState extends State<SettingsView> {
                 ]),
                 const SizedBox(height: 4),
                 Text(
-                  'Keepalive needs "leave running": nothing would stay up '
-                  'otherwise. Refresh and "leave running" contradict each '
+                  'Every cycle stops the codespaces after the session hour, '
+                  'rests, then releases the shared rows back to free so the '
+                  'next cycle/Run scans and claims again. Keepalive touches '
+                  'each codespace every N minutes to hold GitHub\'s default '
+                  '30-minute idle timeout off (must be shorter than the '
+                  'session hour). Refresh and "leave running" contradict each '
                   'other.',
                   style: Theme.of(context).textTheme.bodySmall
                       ?.copyWith(color: scheme.onSurfaceVariant),

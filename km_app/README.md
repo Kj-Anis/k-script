@@ -198,6 +198,23 @@ verified against GitHub first, then published as a new row.
 * Every claim is given back in a `finally` when the run ends, so an account is
   never held past its run.
 
+### Server-side 70-minute auto-release
+
+The KM app also asks the existing Appwrite function `wallet-actions` to queue
+the release, so an active row goes back to `inactive` even if KM is closed or
+crashed. Right after a claim batch (and after a loop top-up) KM logs in as the
+fleet user (`AppwriteSession`) and calls the function's
+`schedule-fleet-release` action with `{ machine, rows: [{id, startedAt}],
+delayMinutes: 70 }`; the API key has no `functions.*` scope, but the function
+is executable by signed-in users. The function uses its own `executions.write`
+scope to schedule one `verify-tokens` execution 70 minutes later. That execution
+releases only rows that are still `active`, still `claimedBy` the same machine
+and still on the same claim (`lastRunAt` matches `startedAt`; the heartbeat
+refreshes `claimedAt` but not `lastRunAt`). The source lives in
+`G:\AndroidStudioProjects\GitToken\functions\wallet-actions` and
+`...\verify-tokens`; both functions stay in place, with one new action and one
+new scheduled mode.
+
 `test/fleet_claim_test.dart` starts a local stand-in for the TablesDB API and
 runs two claims concurrently: it asserts one winner, one `null`, one applied
 write and a rolled-back loser.

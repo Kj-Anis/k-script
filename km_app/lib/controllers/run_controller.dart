@@ -62,6 +62,10 @@ class RunController extends ChangeNotifier {
   /// refresh its snapshot.
   void Function()? onFleetChanged;
 
+  /// Called after a top-up claims more rows so the server-side auto-release
+  /// timer can be queued for them too.
+  Future<void> Function(List<FleetClaim> claims)? onClaimsAcquired;
+
   /// Builds the `gh` runner; tests substitute a fake.
   GhRunner Function(String executable, CancellationToken cancellation)?
   ghRunnerFactory;
@@ -307,6 +311,51 @@ class RunController extends ChangeNotifier {
     unawaited(ledger.release(config, claim, outcome, detail: detail));
   }
 
+  /// Called when one account finishes its session-hour cycle: write the row
+  /// back as inactive (quota untouched) so the next scan can claim it again.
+  Future<void> _releaseCycleAccount(Account account) async {
+    final claim = _claims[account.key];
+    final ledger = fleet;
+    final config = fleetConfig?.call();
+    if (claim == null || ledger == null || config == null) {
+      return;
+    }
+    if (!_released.add(claim.id)) {
+      return;
+    }
+    await ledger.release(
+      config,
+      claim,
+      FleetOutcome.done,
+      detail: 'session cycle complete',
+    );
+  }
+
+  /// Give back anything still held after the cycle (for example a deploy that
+  /// failed before a codespace was entered), so no row stays active while the
+  /// next scan looks for eligible accounts.
+  Future<void> _releaseCycleRemainder() async {
+    final ledger = fleet;
+    final config = fleetConfig?.call();
+    if (ledger == null || config == null) {
+      _claims.clear();
+      return;
+    }
+    final pending = [
+      for (final claim in _claims.values)
+        if (!_released.contains(claim.id)) claim,
+    ];
+    for (final claim in pending) {
+      _released.add(claim.id);
+      await ledger.release(
+        config,
+        claim,
+        FleetOutcome.done,
+        detail: 'session cycle ended',
+      );
+    }
+  }
+
   Future<void> _syncInternetTime(RunRuntime runtime) async {
     runtime.log('syncing the internet clock ...');
     final server = await api.serverTime();
@@ -390,7 +439,7 @@ class RunController extends ChangeNotifier {
             account,
       ];
       if (passAccounts.isEmpty) {
-        logs.warning('every selected account is out of quota; the round ends.');
+        logs.warning('no eligible account is free to run; the round ends.');
         break;
       }
 
@@ -423,7 +472,59 @@ class RunController extends ChangeNotifier {
             _notePassResult(account, result, config),
       );
 
-      final pass = await deploy.runPass(passAccounts);
+      // While a long deploy pass is still starting later accounts, touch the
+      // codespaces that are already up every keepaliveMinutes so GitHub's
+      // default 30-minute idle timeout does not stop them before the
+      // session-hour cycle begins.
+      Timer? passKeepalive;
+      Future<void>? passTouches;
+      if (config.keepaliveMinutes > 0) {
+        final interval = Duration(
+          milliseconds: (config.keepaliveMinutes * 60000).round(),
+        );
+        final keeper = _roundRunner(gh, config, runtime);
+        passKeepalive = Timer.periodic(interval, (_) {
+          if (passTouches != null || runtime.isCancelled) {
+            return;
+          }
+          final targets = <(Account, String)>[];
+          for (final claim in _claims.values) {
+            if (_released.contains(claim.id)) {
+              continue;
+            }
+            final row = _rows[claim.key];
+            if (row != null && row.codespace.isNotEmpty) {
+              targets.add((claim.account, row.codespace));
+            }
+          }
+          if (targets.isEmpty) {
+            return;
+          }
+          passTouches = () async {
+            try {
+              for (final target in targets) {
+                if (runtime.isCancelled) {
+                  return;
+                }
+                await keeper.touchOne(target.$1, target.$2);
+              }
+            } finally {
+              passTouches = null;
+            }
+          }();
+        });
+      }
+
+      final DeploySummary pass;
+      try {
+        pass = await deploy.runPass(passAccounts);
+      } finally {
+        passKeepalive?.cancel();
+      }
+      final pendingTouches = passTouches;
+      if (pendingTouches != null) {
+        await pendingTouches;
+      }
       deployedTotal += pass.ok;
       failedTotal += pass.failed;
       quotaTotal += pass.quota;
@@ -440,25 +541,36 @@ class RunController extends ChangeNotifier {
       final morePasses = endless || loopIndex < config.loops;
       if (config.noStop) {
         logs.info('leave running: the codespace is not stopped for the round.');
-      } else if (morePasses) {
-        logs.info('skipping the round: loop ${loopIndex + 1}/$loopLabel '
-            'restarts what GitHub stopped in the meantime.');
       } else if (mode == RunMode.refresh) {
-        final runner = _roundRunner(gh, config, runtime);
-        _progress = _progress.copyWith(phase: 'refresh');
-        notifyListeners();
-        if (!await runner.refresh(scheduled)) {
-          roundFailures += 1;
+        if (morePasses) {
+          logs.info('skipping the round: loop ${loopIndex + 1}/$loopLabel '
+              'restarts what GitHub stopped in the meantime.');
+        } else {
+          final runner = _roundRunner(gh, config, runtime);
+          _progress = _progress.copyWith(phase: 'refresh');
+          notifyListeners();
+          if (!await runner.refresh(scheduled)) {
+            roundFailures += 1;
+          }
         }
       } else if (scheduled.isNotEmpty) {
         final runner = _roundRunner(gh, config, runtime);
-        _progress = _progress.copyWith(phase: 'round');
+        _progress = _progress.copyWith(phase: 'session hour');
         notifyListeners();
-        if (!await runner.recycle(scheduled)) {
+        if (!await runner.cycle(scheduled, onRelease: _releaseCycleAccount)) {
           roundFailures += 1;
         }
       } else {
         logs.info('no codespace was entered; nothing to check.');
+      }
+
+      if (!config.noStop) {
+        await _releaseCycleRemainder();
+        onFleetChanged?.call();
+        selected.clear();
+        _claims.clear();
+        _released.clear();
+        _suspended.clear();
       }
 
       if (!endless && loopIndex >= config.loops) {
@@ -472,7 +584,7 @@ class RunController extends ChangeNotifier {
         '${roundFailures > 0 ? ', $roundFailures round failure(s)' : ''}.';
     logs.info(_summary!);
 
-    if (config.keepaliveMinutes > 0 && scheduled.isNotEmpty) {
+    if (config.noStop && config.keepaliveMinutes > 0 && scheduled.isNotEmpty) {
       _progress = _progress.copyWith(phase: 'keepalive');
       notifyListeners();
       final runner = _roundRunner(gh, config, runtime);
@@ -525,7 +637,8 @@ class RunController extends ChangeNotifier {
 
     final added = <FleetClaim>[];
     for (final claim in acquired.claims) {
-      if (_claims.containsKey(claim.key)) {
+      final existing = _claims[claim.key];
+      if (existing != null && !_released.contains(existing.id)) {
         continue;
       }
       _claims[claim.key] = claim;
@@ -543,8 +656,13 @@ class RunController extends ChangeNotifier {
     logs.success(
       'fleet: claimed ${plural(added.length, 'account')} more as '
       '${ledger.machine}${extras.isEmpty ? '' : ' (${extras.join(', ')})'} '
-      'for the next loop (${held.length + added.length} in this run).',
+      'for the next cycle (${held.length + added.length} in this run).',
     );
+    try {
+      await onClaimsAcquired?.call(added);
+    } on Object catch (error) {
+      logs.warning('fleet: could not schedule the server auto-release: $error');
+    }
     _progress = _progress.copyWith(total: selected.length);
     onFleetChanged?.call();
     notifyListeners();

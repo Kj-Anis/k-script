@@ -150,6 +150,57 @@ void main() {
         isTrue);
   });
 
+  test('cycle touches during the hour, stops, rests and releases', () async {
+    final log = <String>[];
+    final releases = <String>[];
+    final api = FakeApi(current: codespace(idle: 30));
+    final gh = FakeGh();
+    final runnerInstance = RoundRunner(
+      api: api,
+      gh: gh,
+      probe: FakeProbe(),
+      quota: quota,
+      config: const PipelineConfig(
+        repo: 'o/r',
+        clone: '',
+        stopAfter: StopAfter.codespace,
+        stopDelayMinutes: 60,
+        stopBreakMinutes: 10,
+        keepaliveMinutes: 20,
+        parallel: 1,
+        gap: Gap.zero,
+      ),
+      runtime: fakeRuntime(clock: clock),
+      log: log.add,
+      onRow: (_) {},
+    );
+
+    final ok = await runnerInstance.cycle(
+      [
+        ScheduledCheck(
+          due: DateTime.utc(2026, 12, 17, 10),
+          codespace: 'cs1',
+          account: account,
+        ),
+      ],
+      onRelease: (item) async {
+        releases.add('${item.key}@${clock.nowUtc().toIso8601String()}');
+      },
+    );
+
+    expect(ok, isTrue);
+    expect(gh.count('echo alive'), 2, reason: 'touched at 09:20 and 09:40');
+    expect(api.calls, contains('stop'));
+    expect(releases, hasLength(1));
+    expect(releases.single, startsWith('mapi299@2026-12-17T10:10:00'));
+    final releasedAt = DateTime.parse(releases.single.split('@').last);
+    expect(
+      releasedAt.difference(DateTime.utc(2026, 12, 17, 10, 10)).inMilliseconds,
+      inInclusiveRange(0, 1000),
+    );
+    expect(log.any((line) => line.contains('session cycle complete')), isTrue);
+  });
+
   test('refresh leaves a running session alone', () async {
     final api = FakeApi(current: codespace());
 
