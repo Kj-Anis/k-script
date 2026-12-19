@@ -65,12 +65,31 @@ class SystemGhRunner implements GhRunner {
 
   final CancellationToken cancellation;
 
+  void _prepareChildEnvironment(Map<String, String> env) {
+    // gh codespace ssh scans ~/.ssh and errors out on a fresh user profile
+    // (Windows Server images have no .ssh folder yet). Create it before the
+    // child runs; HOME is also pointed at the profile in case it is missing.
+    final profile = (env['USERPROFILE'] ?? env['HOME'] ?? '').trim();
+    if (profile.isEmpty) {
+      return;
+    }
+    if ((env['HOME'] ?? '').trim().isEmpty) {
+      env['HOME'] = profile;
+    }
+    try {
+      Directory(joinPath(profile, '.ssh')).createSync(recursive: true);
+    } on Object {
+      // Not fatal here; gh will report its own error.
+    }
+  }
+
   Map<String, String> _environment(String token) {
     final env = Map<String, String>.from(Platform.environment);
     env['GH_TOKEN'] = token;
     env.remove('GITHUB_TOKEN');
     env['GH_NO_UPDATE_NOTIFIER'] = '1';
     env['GH_PROMPT_DISABLED'] = '1';
+    _prepareChildEnvironment(env);
     final exe = executable;
     if (exe != null && exe.trim().isNotEmpty) {
       // `gh codespace ssh` hands the session to OpenSSH's `ssh`. The bundled

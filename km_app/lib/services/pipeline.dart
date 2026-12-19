@@ -263,7 +263,10 @@ class Pipeline {
         return;
       }
       if (attempt == 1 || attempt % 6 == 0) {
-        runtime.log('waiting for ssh ($attempt) ...');
+        final reason = result.messageUpTo(160).replaceAll('\n', ' ').trim();
+        runtime.log(
+          'waiting for ssh ($attempt) ...${reason.isEmpty ? '' : ' [$reason]'}',
+        );
       }
       await runtime.sleep(const Duration(seconds: 5));
     }
