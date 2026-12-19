@@ -10,7 +10,7 @@ void main() {
   test('bundled CA chain loads into the platform trust context', () {
     expect(
       RegExp('BEGIN CERTIFICATE').allMatches(fleetCaPem).length,
-      9,
+      10,
       reason: 'Appwrite, GitHub ECC, Microsoft tunnel and ISRG roots',
     );
     final tls = TlsService();
