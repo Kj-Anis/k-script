@@ -50,5 +50,8 @@ app.*.map.json
 # Runtime files copied into the build bundle (gh CLI, ssh, VC++ runtime)
 /bundled/
 
+# Installer output (windows/installer/km_app.iss)
+/dist/
+
 # Widget Preview related
 .widget_preview/

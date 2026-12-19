@@ -66,6 +66,19 @@ A target PC needs only Windows 10 (1809+) / 11 x64 and internet access: copy
 the whole `Release` folder, run `km_app.exe`, press Run. TLS uses the Windows
 certificate store; no `gh`, OpenSSH or VC++ installer is needed.
 
+Also the whole bundle can be compiled into one standalone installer with
+Inno Setup 7 (`windows/installer/km_app.iss`):
+
+```powershell
+cd km_app\windows\installer
+& "G:\win-apps\Inno Setup 7\ISCC.exe" km_app.iss
+```
+
+The result is `km_app\dist\KM-Fleet-Console-Setup-1.0.0.exe` (about 22 MB).
+It installs per-user into `%LOCALAPPDATA%\Programs\KM Fleet Console` (no
+admin prompt), adds Start-menu and desktop shortcuts, and offers to launch
+the app. The installed folder is the same self-contained Release tree.
+
 Tests analyse and exercise the pipeline without GitHub, without `gh` and
 without waiting:
 
