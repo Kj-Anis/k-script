@@ -8,6 +8,7 @@ import 'dart:io';
 import '../core/cancellation.dart';
 import '../core/constants.dart';
 import '../core/errors.dart';
+import '../core/paths.dart';
 
 class GhResult {
   const GhResult(this.code, this.stdout, this.stderr);
@@ -90,6 +91,14 @@ class SystemGhRunner implements GhRunner {
         final existing = env[pathKey] ?? '';
         env[pathKey] = existing.isEmpty ? dir : '$dir$separator$existing';
       }
+    }
+    // Go's GitHub CLI honors SSL_CERT_FILE: use the bundled public CA chain
+    // next to the exe so a trimmed Windows root store can still reach GitHub.
+    final certs = File(
+      joinPath(joinPath(File(Platform.resolvedExecutable).parent.path, 'certs'), 'bundled-ca.pem'),
+    );
+    if (certs.existsSync()) {
+      env['SSL_CERT_FILE'] = certs.path;
     }
     return env;
   }

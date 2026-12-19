@@ -10,8 +10,8 @@ void main() {
   test('bundled CA chain loads into the platform trust context', () {
     expect(
       RegExp('BEGIN CERTIFICATE').allMatches(fleetCaPem).length,
-      2,
-      reason: 'intermediate + root',
+      5,
+      reason: 'Appwrite CA chain + GitHub ECC chain',
     );
     final tls = TlsService();
     expect(tls.context(), isNotNull);
