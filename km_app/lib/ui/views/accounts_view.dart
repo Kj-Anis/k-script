@@ -189,6 +189,8 @@ class _AccountsViewState extends State<AccountsView> {
                                   ? app.tokenStore.file.path
                                   : (app.settings.appwrite.isConfigured
                                       ? '${app.settings.appwrite.normalizedEndpoint} · '
+                                          'project ${app.settings.appwrite.projectId}'
+                                          '${app.settings.appwrite.hasUsableFallback ? ' → ${app.settings.appwrite.fallback!.projectId}' : ''} · '
                                           'database ${app.settings.appwrite.databaseId} · '
                                           'table ${app.settings.appwrite.collectionId}'
                                       : 'The Appwrite connection is not configured yet.'),

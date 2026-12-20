@@ -22,6 +22,19 @@ const builtIn = FleetDefaults(
 
 const noDefaults = FleetDefaults();
 
+const builtInWithFallback = FleetDefaults(
+  endpoint: 'https://sgp.cloud.appwrite.io/v1',
+  projectId: 'proj',
+  apiKey: 'embedded-key',
+  databaseId: 'git_token',
+  collectionId: 'github_accounts',
+  fallbackEndpoint: 'https://sgp.cloud.appwrite.io/v1',
+  fallbackProjectId: 'proj-backup',
+  fallbackApiKey: 'backup-key',
+  fallbackDatabaseId: 'git_token',
+  fallbackCollectionId: 'github_accounts',
+);
+
 void main() {
   group('FleetDefaults', () {
     test('a build with the table and login is live out of the box', () {
@@ -99,6 +112,59 @@ void main() {
       expect(filled.fleetEmail, 'km-fleet@example.com');
       expect(filled.fleetPassword, 'embedded-password');
       expect(filled.liveReady, isTrue);
+    });
+
+    test('a build with a fallback project embeds both connections', () {
+      final settings = builtInWithFallback.fresh();
+
+      expect(settings.appwrite.projectId, 'proj');
+      expect(settings.appwrite.hasUsableFallback, isTrue);
+      expect(settings.appwrite.fallback?.projectId, 'proj-backup');
+      expect(settings.appwrite.fallback?.apiKey, 'backup-key');
+      expect(settings.appwrite.fallback?.databaseId, 'git_token');
+    });
+
+    test('fill migrates settings that point at the retired main project', () {
+      const oldMain = AppwriteConfig(
+        endpoint: 'https://sgp.cloud.appwrite.io/v1',
+        projectId: '6b2030de001765bca40e',
+        apiKey: 'old-key',
+        databaseId: 'git_token',
+        collectionId: 'github_accounts',
+      );
+      const settings = AppSettings(
+        source: AccountSourceKind.appwrite,
+        liveUpdates: true,
+        fleetEmail: 'km-fleet-2@example.com',
+        fleetPassword: 'old-password',
+        appwrite: oldMain,
+      );
+
+      final filled = builtInWithFallback.fill(settings);
+
+      expect(filled.appwrite.projectId, 'proj');
+      expect(filled.appwrite.apiKey, 'embedded-key');
+      expect(filled.appwrite.fallback?.projectId, 'proj-backup');
+      expect(filled.liveUpdates, isFalse);
+      expect(filled.fleetEmail, isEmpty);
+      expect(filled.fleetPassword, isEmpty);
+    });
+
+    test('fill attaches the embedded fallback to the same primary project', () {
+      const settings = AppSettings(
+        appwrite: AppwriteConfig(
+          endpoint: 'https://sgp.cloud.appwrite.io/v1',
+          projectId: 'proj',
+          apiKey: 'mine',
+          databaseId: 'git_token',
+          collectionId: 'github_accounts',
+        ),
+      );
+
+      final filled = builtInWithFallback.fill(settings);
+
+      expect(filled.appwrite.apiKey, 'mine');
+      expect(filled.appwrite.fallback?.projectId, 'proj-backup');
     });
 
     test('a missing email or password is filled on its own', () {

@@ -98,13 +98,45 @@ void main() {
       );
     });
 
-    test('round-trips through JSON', () {
-      final restored = AppwriteConfig.fromJson(config.toJson());
+    test('round-trips through JSON including the fallback connection', () {
+      final withFallback = config.copyWith(
+        fallback: config.copyWith(
+          projectId: 'proj-backup',
+          apiKey: 'standard_backup',
+        ),
+      );
+      final restored = AppwriteConfig.fromJson(withFallback.toJson());
       expect(restored.endpoint, config.endpoint);
       expect(restored.projectId, 'proj');
       expect(restored.apiKey, 'standard_key');
       expect(restored.pageSize, 50);
       expect(restored.collectionId, 'github_accounts');
+      expect(restored.hasUsableFallback, isTrue);
+      expect(restored.fallback?.projectId, 'proj-backup');
+      expect(restored.fallback?.apiKey, 'standard_backup');
+      expect(restored.fallback?.databaseId, 'main');
+      expect(restored.sameAs(withFallback), isTrue);
+    });
+
+    test('detaches and clears the fallback chain', () {
+      final withFallback = config.copyWith(
+        fallback: config.copyWith(projectId: 'proj-backup'),
+      );
+      final detached = withFallback.detached();
+      expect(detached.fallback, isNull);
+      expect(detached.projectId, 'proj');
+      expect(detached.sameAs(config), isTrue);
+      expect(withFallback.copyWith(fallback: null).hasUsableFallback, isFalse);
+    });
+
+    test('a partial fallback fails validation', () {
+      final broken = config.copyWith(
+        fallback: const AppwriteConfig(projectId: 'proj-backup'),
+      );
+      expect(
+        broken.validate(),
+        contains('fallback: the Appwrite API key is missing'),
+      );
     });
   });
 

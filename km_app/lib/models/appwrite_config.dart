@@ -20,6 +20,7 @@ class AppwriteConfig {
     this.databaseId = '',
     this.collectionId = '',
     this.pageSize = 100,
+    this.fallback,
   });
 
   /// e.g. `https://sgp.cloud.appwrite.io/v1`
@@ -37,12 +38,31 @@ class AppwriteConfig {
   /// Rows per request (Appwrite caps this at 100).
   final int pageSize;
 
+  /// Optional second project/table used when the primary project answers with
+  /// an Appwrite plan/quota/rate limit. Expected to hold the same fleet table
+  /// (a clone), so the app can keep reading and claiming without waiting for
+  /// the limit to reset.
+  final AppwriteConfig? fallback;
+
   bool get isConfigured =>
       endpoint.trim().isNotEmpty &&
       projectId.trim().isNotEmpty &&
       apiKey.trim().isNotEmpty &&
       databaseId.trim().isNotEmpty &&
       collectionId.trim().isNotEmpty;
+
+  /// A fallback object with only the default endpoint set is treated as blank.
+  bool get isBlank =>
+      projectId.trim().isEmpty &&
+      apiKey.trim().isEmpty &&
+      databaseId.trim().isEmpty &&
+      collectionId.trim().isEmpty;
+
+  bool get hasUsableFallback => fallback != null && fallback!.isConfigured;
+
+  /// This connection without its fallback chain, suitable for a single claim's
+  /// write-back target.
+  AppwriteConfig detached() => copyWith(fallback: null);
 
   String get normalizedEndpoint {
     var value = endpoint.trim();
@@ -134,7 +154,31 @@ class AppwriteConfig {
     if (pageSize < 1 || pageSize > 100) {
       errors.add('the page size must be between 1 and 100');
     }
+    final backup = fallback;
+    if (backup != null && !backup.isBlank) {
+      for (final error in backup.validate()) {
+        errors.add('fallback: $error');
+      }
+    }
     return errors;
+  }
+
+  /// Field-by-field comparison including the optional fallback chain.
+  bool sameAs(AppwriteConfig other) {
+    bool sameSingle(AppwriteConfig left, AppwriteConfig right) =>
+        left.endpoint == right.endpoint &&
+        left.projectId == right.projectId &&
+        left.apiKey == right.apiKey &&
+        left.databaseId == right.databaseId &&
+        left.collectionId == right.collectionId &&
+        left.pageSize == right.pageSize;
+    if (!sameSingle(this, other)) {
+      return false;
+    }
+    if (fallback == null || other.fallback == null) {
+      return fallback == null && other.fallback == null;
+    }
+    return fallback!.sameAs(other.fallback!);
   }
 
   AppwriteConfig copyWith({
@@ -144,6 +188,7 @@ class AppwriteConfig {
     String? databaseId,
     String? collectionId,
     int? pageSize,
+    Object? fallback = _unset,
   }) {
     return AppwriteConfig(
       endpoint: endpoint ?? this.endpoint,
@@ -152,6 +197,9 @@ class AppwriteConfig {
       databaseId: databaseId ?? this.databaseId,
       collectionId: collectionId ?? this.collectionId,
       pageSize: pageSize ?? this.pageSize,
+      fallback: identical(fallback, _unset)
+          ? this.fallback
+          : fallback as AppwriteConfig?,
     );
   }
 
@@ -162,6 +210,7 @@ class AppwriteConfig {
     'databaseId': databaseId,
     'collectionId': collectionId,
     'pageSize': pageSize,
+    if (fallback != null) 'fallback': fallback!.toJson(),
   };
 
   factory AppwriteConfig.fromJson(Map<String, dynamic> json) {
@@ -175,6 +224,13 @@ class AppwriteConfig {
       pageSize: json['pageSize'] is num
           ? (json['pageSize'] as num).toInt().clamp(1, 100)
           : fallback.pageSize,
+      fallback: json['fallback'] is Map
+          ? AppwriteConfig.fromJson(
+              Map<String, dynamic>.from(json['fallback'] as Map),
+            )
+          : null,
     );
   }
 }
+
+const Object _unset = Object();

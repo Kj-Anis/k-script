@@ -357,8 +357,10 @@ class _FleetPanel extends StatelessWidget {
 
     return Panel(
       title: 'Shared fleet table',
-      subtitle: '${config.databaseId}/${config.collectionId} · this PC claims '
-          'as "${app.machineName}" · ${snapshot.total} row(s)',
+      subtitle: '${config.databaseId}/${config.collectionId} · project '
+          '${config.projectId}'
+          '${config.hasUsableFallback ? ' → ${config.fallback!.projectId}' : ''}'
+          ' · this PC claims as "${app.machineName}" · ${snapshot.total} row(s)',
       trailing: OutlinedButton.icon(
         onPressed: accounts.fetching ? null : () => app.fetchAppwrite(),
         icon: accounts.fetching

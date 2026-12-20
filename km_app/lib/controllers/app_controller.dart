@@ -68,6 +68,7 @@ class AppController extends ChangeNotifier {
   Timer? _heartbeat;
   FleetRealtime? _realtime;
   StreamSubscription<FleetEvent>? _liveSubscription;
+  bool _releaseLoginWarned = false;
 
   /// The name written into `claimedBy`: the host name unless the user typed
   /// one in Settings. Every PC that runs KM needs a different value.
@@ -231,12 +232,7 @@ class AppController extends ChangeNotifier {
         next.insecure != settings.insecure ||
         next.caBundle != settings.caBundle;
     final ghChanged = next.ghPath != settings.ghPath;
-    final appwriteChanged =
-        next.appwrite.endpoint != settings.appwrite.endpoint ||
-        next.appwrite.projectId != settings.appwrite.projectId ||
-        next.appwrite.apiKey != settings.appwrite.apiKey ||
-        next.appwrite.databaseId != settings.appwrite.databaseId ||
-        next.appwrite.collectionId != settings.appwrite.collectionId;
+    final appwriteChanged = !next.appwrite.sameAs(settings.appwrite);
     final sourceChanged = next.source != settings.source;
     final machineChanged = next.machineName != settings.machineName;
     final staleChanged = next.fleetStaleHours != settings.fleetStaleHours;
@@ -244,6 +240,9 @@ class AppController extends ChangeNotifier {
         next.liveUpdates != settings.liveUpdates ||
         next.fleetEmail != settings.fleetEmail ||
         next.fleetPassword != settings.fleetPassword;
+    if (liveChanged) {
+      _releaseLoginWarned = false;
+    }
 
     settings = next;
     await settingsStore.save(next);
@@ -406,15 +405,19 @@ class AppController extends ChangeNotifier {
     final email = settings.fleetEmail.trim();
     final password = settings.fleetPassword;
     if (email.isEmpty || password.isEmpty) {
-      logs.warning(
-        'fleet: server auto-release for ${claim.key} not scheduled (the fleet '
-        'account login is empty in Settings).',
-      );
+      if (!_releaseLoginWarned) {
+        _releaseLoginWarned = true;
+        logs.warning(
+          'fleet: server auto-release is off (the fleet account login is '
+          'empty in Settings; the local cycle still releases rows).',
+        );
+      }
       return;
     }
     try {
+      final target = claim.connection ?? settings.appwrite;
       final response = await releaseScheduler.scheduleRelease(
-        settings.appwrite,
+        target,
         email: email,
         password: password,
         machine: machineName,

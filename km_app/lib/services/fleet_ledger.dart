@@ -14,6 +14,7 @@
 library;
 
 import '../core/clock.dart';
+import '../core/errors.dart';
 import '../core/runtime.dart';
 import '../models/account.dart';
 import '../models/appwrite_config.dart';
@@ -33,11 +34,18 @@ class FleetLedger {
     required this.machine,
     this.staleAfter = const Duration(hours: 4),
     this.claimWorkers = 6,
+    this.limitCooldown = const Duration(minutes: 15),
   });
 
   final FleetSource source;
   final Clock clock;
   final LogSink log;
+
+  /// How long a project that answered with an Appwrite limit is skipped before
+  /// the ledger tries it again (and falls back to the next project meanwhile).
+  final Duration limitCooldown;
+
+  final Map<String, DateTime> _limitedUntil = <String, DateTime>{};
 
   /// How many claim transactions may be in flight at once. The transaction
   /// compare-and-set still gives exactly one winner per row; parallel workers
@@ -52,8 +60,91 @@ class FleetLedger {
   /// A claim older than this is treated as abandoned.
   Duration staleAfter;
 
+  String _connectionKey(AppwriteConfig config) =>
+      '${config.normalizedEndpoint}|${config.projectId.trim()}|'
+      '${config.databaseId.trim()}|${config.collectionId.trim()}';
+
+  /// Primary plus its usable fallback, in try order, with each one stripped of
+  /// its own fallback chain so a concrete request never recurses.
+  List<AppwriteConfig> _connections(AppwriteConfig config) {
+    final all = <AppwriteConfig>[config.detached()];
+    final backup = config.fallback;
+    if (backup != null && backup.isConfigured) {
+      all.add(backup.detached());
+    }
+    return all;
+  }
+
+  /// Connections that are not inside their limit cooldown. When every project
+  /// is cooling down, all are retried in order rather than failing locally.
+  List<AppwriteConfig> _availableConnections(AppwriteConfig config) {
+    final now = clock.nowUtc();
+    final all = _connections(config);
+    final ready = <AppwriteConfig>[];
+    for (final connection in all) {
+      final key = _connectionKey(connection);
+      final until = _limitedUntil[key];
+      if (until != null) {
+        if (now.isBefore(until)) {
+          continue;
+        }
+        _limitedUntil.remove(key);
+      }
+      ready.add(connection);
+    }
+    return ready.isEmpty ? all : ready;
+  }
+
+  void _markLimited(
+    AppwriteConfig connection,
+    Object error, {
+    AppwriteConfig? next,
+  }) {
+    final key = _connectionKey(connection);
+    final first = !_limitedUntil.containsKey(key);
+    _limitedUntil[key] = clock.nowUtc().add(limitCooldown);
+    if (!first) {
+      return;
+    }
+    final detail = error is ApiError ? error.message : '$error';
+    final target = next == null
+        ? ''
+        : '; switching to project ${next.projectId.trim()}';
+    log(
+      'fleet: project ${connection.projectId.trim()} hit an Appwrite limit '
+      '($detail)$target.',
+    );
+  }
+
+  AppwriteConfig _connectionFor(AppwriteConfig config, FleetClaim claim) {
+    final connection = claim.connection;
+    return connection == null ? config.detached() : connection.detached();
+  }
+
   /// Read the whole table for the UI. Throws on a connection problem.
-  Future<FleetSnapshot> snapshot(AppwriteConfig config) => source.fetch(config);
+  ///
+  /// When the primary project is out of Appwrite quota/rate limit, the same
+  /// read is retried against the optional fallback clone.
+  Future<FleetSnapshot> snapshot(AppwriteConfig config) async {
+    final connections = _availableConnections(config);
+    Object? lastError;
+    for (var index = 0; index < connections.length; index++) {
+      final connection = connections[index];
+      try {
+        return await source.fetch(connection);
+      } on Object catch (error) {
+        if (!isAppwriteLimitError(error)) {
+          rethrow;
+        }
+        lastError = error;
+        final next = index + 1 < connections.length
+            ? connections[index + 1]
+            : null;
+        _markLimited(connection, error, next: next);
+      }
+    }
+    throw lastError!;
+  }
 
   /// Pick free, in-quota accounts, claim them and return them as a batch.
   ///
@@ -68,96 +159,174 @@ class FleetLedger {
     int limit = 100,
     Set<String> heldIds = const {},
   }) async {
-    final page = await source.fetch(config);
-    final now = clock.nowUtc();
-    final warnings = [...page.warnings];
+    final connections = _availableConnections(config);
+    final claims = <FleetClaim>[];
+    final warnings = <String>[];
     var outOfQuota = 0;
     var takenByOthers = 0;
-    final candidates = [...page.rows]..sort(_oldestFirst);
-    final claimed = <({int order, FleetClaim claim})>[];
-    final workers = claimWorkers < 1 ? 1 : claimWorkers;
-    var next = 0;
-    var inFlight = 0;
+    final now = clock.nowUtc();
+    final claimedIds = <String>{...heldIds};
+    final claimedLogins = <String>{};
+    Object? lastLimitError;
 
-    bool limitReached() => limit > 0 && claimed.length + inFlight >= limit;
+    for (var index = 0; index < connections.length; index++) {
+      if (limit > 0 && claims.length >= limit) {
+        break;
+      }
+      final connection = connections[index];
+      final next = index + 1 < connections.length
+          ? connections[index + 1]
+          : null;
 
-    Future<void> worker() async {
-      while (true) {
-        if (limitReached()) {
-          return;
+      final FleetSnapshot page;
+      try {
+        page = await source.fetch(connection);
+      } on Object catch (error) {
+        if (!isAppwriteLimitError(error)) {
+          rethrow;
         }
-        if (next >= candidates.length) {
-          return;
-        }
-        final order = next++;
-        final candidate = candidates[order];
-        if (heldIds.contains(candidate.id)) {
-          continue;
-        }
-        if (candidate.status == FleetStatus.suspended) {
-          continue;
-        }
-        if (!candidate.hasToken) {
-          continue;
-        }
+        lastLimitError = error;
+        _markLimited(connection, error, next: next);
+        continue;
+      }
+      warnings.addAll(page.warnings);
+      final candidates = [...page.rows]..sort(_oldestFirst);
+      final indexedClaims = <({int order, FleetClaim claim})>[];
+      final workers = claimWorkers < 1 ? 1 : claimWorkers;
+      final workerCount = candidates.length < workers
+          ? candidates.length
+          : workers;
+      var nextIndex = 0;
+      var inFlight = 0;
+      Object? limitError;
 
-        if (candidate.status == FleetStatus.active &&
-            candidate.claimedBy != machine &&
-            !candidate.isStale(now, staleAfter)) {
-          takenByOthers += 1;
-          continue;
-        }
-        if (candidate.status == FleetStatus.active) {
-          final who = candidate.claimedBy.isEmpty
-              ? 'nobody'
-              : candidate.claimedBy;
-          final why = candidate.claimedBy == machine
-              ? 'this PC left it behind'
-              : 'the claim from $who is stale';
-          log('fleet: reclaiming ${candidate.login} ($why)');
-        }
+      bool limitReached() =>
+          limit > 0 && claims.length + indexedClaims.length + inFlight >= limit;
 
-        if (!candidate.quotaUsableAt(now)) {
-          outOfQuota += 1;
-          continue;
-        }
+      Future<void> worker() async {
+        while (true) {
+          if (limitError != null) {
+            return;
+          }
+          if (limitReached()) {
+            return;
+          }
+          if (nextIndex >= candidates.length) {
+            return;
+          }
+          final order = nextIndex++;
+          final candidate = candidates[order];
+          if (claimedIds.contains(candidate.id)) {
+            continue;
+          }
+          final loginKey = candidate.login.trim().toLowerCase();
+          if (loginKey.isNotEmpty && claimedLogins.contains(loginKey)) {
+            continue;
+          }
+          if (candidate.status == FleetStatus.suspended) {
+            continue;
+          }
+          if (!candidate.hasToken) {
+            continue;
+          }
 
-        // Reserve a slot before any await; a lost race frees it again and this
-        // worker goes on to the next candidate.
-        inFlight += 1;
-        var row = candidate;
-        if (!row.quotaAvailable) {
-          // The monthly reset has passed: put the row back to quota = yes
-          // first, so the table shows the truth even if claiming below fails.
+          if (candidate.status == FleetStatus.active &&
+              candidate.claimedBy != machine &&
+              !candidate.isStale(now, staleAfter)) {
+            takenByOthers += 1;
+            continue;
+          }
+          if (candidate.status == FleetStatus.active) {
+            final who = candidate.claimedBy.isEmpty
+                ? 'nobody'
+                : candidate.claimedBy;
+            final why = candidate.claimedBy == machine
+                ? 'this PC left it behind'
+                : 'the claim from $who is stale';
+            log('fleet: reclaiming ${candidate.login} ($why)');
+          }
+
+          if (!candidate.quotaUsableAt(now)) {
+            outOfQuota += 1;
+            continue;
+          }
+
+          // Reserve a slot before any await; a lost race frees it again and this
+          // worker goes on to the next candidate.
+          inFlight += 1;
           try {
-            row = await source.updateRow(config, row.id, {
-              FleetColumns.quota: 'yes',
-              FleetColumns.resetAt: null,
-            });
-            log('fleet: ${row.login} is usable again after the monthly reset');
+            var row = candidate;
+            if (!row.quotaAvailable) {
+              // The monthly reset has passed: put the row back to quota = yes
+              // first, so the table shows the truth even if claiming below fails.
+              try {
+                row = await source.updateRow(connection, row.id, {
+                  FleetColumns.quota: 'yes',
+                  FleetColumns.resetAt: null,
+                });
+                log(
+                  'fleet: ${row.login} is usable again after the monthly reset',
+                );
+              } on Object catch (error) {
+                if (isAppwriteLimitError(error)) {
+                  limitError ??= error;
+                  return;
+                }
+                warnings.add(
+                  '${candidate.login}: could not clear the old quota: $error',
+                );
+                row = candidate.copyWith(quotaAvailable: true, clearReset: true);
+              }
+            }
+
+            final claimedRow = await _claim(connection, row);
+            if (claimedRow == null) {
+              takenByOthers += 1;
+              log('fleet: ${row.login} was taken by another KM instance.');
+              continue;
+            }
+            claimedIds.add(row.id);
+            if (loginKey.isNotEmpty) {
+              claimedLogins.add(loginKey);
+            }
+            indexedClaims.add((
+              order: order,
+              claim: FleetClaim(row: claimedRow, connection: connection),
+            ));
           } on Object catch (error) {
-            warnings.add(
-              '${candidate.login}: could not clear the old quota: $error',
-            );
-            row = candidate.copyWith(quotaAvailable: true, clearReset: true);
+            if (isAppwriteLimitError(error)) {
+              limitError ??= error;
+              return;
+            }
+            log('fleet: could not claim ${candidate.login}: $error');
+          } finally {
+            inFlight -= 1;
           }
         }
+      }
 
-        final claimedRow = await _claim(config, row);
-        inFlight -= 1;
-        if (claimedRow == null) {
-          takenByOthers += 1;
-          log('fleet: ${row.login} was taken by another KM instance.');
-          continue;
-        }
-        claimed.add((order: order, claim: FleetClaim(row: claimedRow)));
+      await Future.wait([for (var i = 0; i < workerCount; i++) worker()]);
+      indexedClaims.sort((a, b) => a.order.compareTo(b.order));
+      for (final entry in indexedClaims) {
+        claims.add(entry.claim);
+      }
+      final hitLimit = limitError;
+      if (hitLimit != null) {
+        lastLimitError = hitLimit;
+        _markLimited(connection, hitLimit, next: next);
       }
     }
 
-    await Future.wait([for (var i = 0; i < workers; i++) worker()]);
-    claimed.sort((a, b) => a.order.compareTo(b.order));
-    final claims = [for (final entry in claimed) entry.claim];
-
+    final lastLimit = lastLimitError;
+    if (claims.isEmpty && lastLimit != null) {
+      throw lastLimit;
+    }
+    if (lastLimit != null && claims.isNotEmpty) {
+      warnings.add(
+        'an Appwrite project hit its limit; used the available table(s) '
+        'for ${claims.length} claimed account(s).',
+      );
+    }
     return FleetAcquisition(
       claims: claims,
       outOfQuota: outOfQuota,
@@ -179,21 +348,25 @@ class FleetLedger {
     final lost = <String>[];
     final now = clock.nowUtc();
     for (final claim in claims) {
+      final connection = _connectionFor(config, claim);
       try {
-        final current = await source.getRow(config, claim.id);
+        final current = await source.getRow(connection, claim.id);
         if (current == null || current.claimedBy != machine) {
           lost.add(claim.key);
           continue;
         }
-        await source.updateRow(config, claim.id, {
+        await source.updateRow(connection, claim.id, {
           FleetColumns.claimedBy: machine,
           FleetColumns.claimedAt: isoStamp(now),
         });
-        final fresh = await source.getRow(config, claim.id);
+        final fresh = await source.getRow(connection, claim.id);
         if (fresh == null || fresh.claimedBy != machine) {
           lost.add(claim.key);
         }
       } on Object catch (error) {
+        if (isAppwriteLimitError(error)) {
+          _markLimited(connection, error);
+        }
         log('fleet: heartbeat for ${claim.key} failed: $error');
       }
     }
@@ -253,24 +426,46 @@ class FleetLedger {
     if (login.isEmpty || account.token.trim().isEmpty) {
       return null;
     }
-    final page = await source.fetch(config);
-    for (final row in page.rows) {
-      if (row.login.toLowerCase() == login.toLowerCase()) {
-        log(
-          'fleet: $login is already in the table (status ${row.status.label})',
+    final connections = _availableConnections(config);
+    Object? lastLimitError;
+    for (var index = 0; index < connections.length; index++) {
+      final connection = connections[index];
+      final next = index + 1 < connections.length
+          ? connections[index + 1]
+          : null;
+      try {
+        final page = await source.fetch(connection);
+        for (final row in page.rows) {
+          if (row.login.toLowerCase() == login.toLowerCase()) {
+            log(
+              'fleet: $login is already in the table (status '
+              '${row.status.label})',
+            );
+            return row;
+          }
+        }
+        final now = clock.nowUtc();
+        final draft = FleetRow(
+          id: '',
+          login: login,
+          token: account.token.trim(),
         );
-        return row;
+        final created = await source.createRow(
+          connection,
+          draft.createPayload(now),
+          rowId: _rowId(login),
+        );
+        log('fleet: added $login to the shared table');
+        return created;
+      } on Object catch (error) {
+        if (!isAppwriteLimitError(error)) {
+          rethrow;
+        }
+        lastLimitError = error;
+        _markLimited(connection, error, next: next);
       }
     }
-    final now = clock.nowUtc();
-    final draft = FleetRow(id: '', login: login, token: account.token.trim());
-    final created = await source.createRow(
-      config,
-      draft.createPayload(now),
-      rowId: _rowId(login),
-    );
-    log('fleet: added $login to the shared table');
-    return created;
+    throw lastLimitError!;
   }
 
   /// Appwrite row ids accept a-z, 0-9, `_`, `-` and a dot; derive one from the
@@ -286,11 +481,15 @@ class FleetLedger {
     Map<String, dynamic> data, {
     required String what,
   }) async {
+    final connection = _connectionFor(config, claim);
     try {
-      await source.updateRow(config, claim.id, data);
+      await source.updateRow(connection, claim.id, data);
       log('fleet: ${claim.key} released ($what)');
       return true;
     } on Object catch (error) {
+      if (isAppwriteLimitError(error)) {
+        _markLimited(connection, error);
+      }
       log('fleet: could not release ${claim.key}: $error');
       return false;
     }
@@ -311,6 +510,9 @@ class FleetLedger {
       log('fleet: claimed ${row.login}');
       return fresh;
     } on Object catch (error) {
+      if (isAppwriteLimitError(error)) {
+        rethrow;
+      }
       log('fleet: could not claim ${row.login}: $error');
       return null;
     }

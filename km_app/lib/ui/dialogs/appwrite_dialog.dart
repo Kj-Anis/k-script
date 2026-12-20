@@ -25,20 +25,35 @@ class _AppwriteDialogState extends State<AppwriteDialog> {
   late final TextEditingController _key;
   late final TextEditingController _database;
   late final TextEditingController _collection;
+  late final TextEditingController _fallbackEndpoint;
+  late final TextEditingController _fallbackProject;
+  late final TextEditingController _fallbackKey;
+  late final TextEditingController _fallbackDatabase;
+  late final TextEditingController _fallbackCollection;
 
   bool _showKey = false;
+  bool _showFallbackKey = false;
   bool _busy = false;
   String? _error;
 
   @override
   void initState() {
     super.initState();
-    _start = AppScope.read(context).settings.appwrite;
-    _endpoint = TextEditingController(text: _start.endpoint);
-    _project = TextEditingController(text: _start.projectId);
-    _key = TextEditingController(text: _start.apiKey);
-    _database = TextEditingController(text: _start.databaseId);
-    _collection = TextEditingController(text: _start.collectionId);
+    final config = AppScope.read(context).settings.appwrite;
+    _start = config;
+    final backup = config.fallback;
+    _endpoint = TextEditingController(text: config.endpoint);
+    _project = TextEditingController(text: config.projectId);
+    _key = TextEditingController(text: config.apiKey);
+    _database = TextEditingController(text: config.databaseId);
+    _collection = TextEditingController(text: config.collectionId);
+    _fallbackEndpoint = TextEditingController(text: backup?.endpoint ?? '');
+    _fallbackProject = TextEditingController(text: backup?.projectId ?? '');
+    _fallbackKey = TextEditingController(text: backup?.apiKey ?? '');
+    _fallbackDatabase = TextEditingController(text: backup?.databaseId ?? '');
+    _fallbackCollection = TextEditingController(
+      text: backup?.collectionId ?? '',
+    );
   }
 
   @override
@@ -49,10 +64,40 @@ class _AppwriteDialogState extends State<AppwriteDialog> {
       _key,
       _database,
       _collection,
+      _fallbackEndpoint,
+      _fallbackProject,
+      _fallbackKey,
+      _fallbackDatabase,
+      _fallbackCollection,
     ]) {
       controller.dispose();
     }
     super.dispose();
+  }
+
+  AppwriteConfig? _fallback() {
+    final allEmpty =
+        _fallbackEndpoint.text.trim().isEmpty &&
+        _fallbackProject.text.trim().isEmpty &&
+        _fallbackKey.text.trim().isEmpty &&
+        _fallbackDatabase.text.trim().isEmpty &&
+        _fallbackCollection.text.trim().isEmpty;
+    if (allEmpty) {
+      return null;
+    }
+    return AppwriteConfig(
+      endpoint: _fallbackEndpoint.text.trim().isEmpty
+          ? _endpoint.text.trim()
+          : _fallbackEndpoint.text.trim(),
+      projectId: _fallbackProject.text.trim(),
+      apiKey: _fallbackKey.text.trim(),
+      databaseId: _fallbackDatabase.text.trim().isEmpty
+          ? _database.text.trim()
+          : _fallbackDatabase.text.trim(),
+      collectionId: _fallbackCollection.text.trim().isEmpty
+          ? _collection.text.trim()
+          : _fallbackCollection.text.trim(),
+    );
   }
 
   AppwriteConfig _config() => _start.copyWith(
@@ -61,6 +106,7 @@ class _AppwriteDialogState extends State<AppwriteDialog> {
         apiKey: _key.text.trim(),
         databaseId: _database.text.trim(),
         collectionId: _collection.text.trim(),
+        fallback: _fallback(),
       );
 
   Future<void> _save(AppController app, {bool fetch = false}) async {
@@ -93,6 +139,8 @@ class _AppwriteDialogState extends State<AppwriteDialog> {
     final app = AppScope.of(context);
     final scheme = Theme.of(context).colorScheme;
     final keyMasked = app.settings.appwrite.apiKey.isNotEmpty;
+    final fallbackKeyMasked =
+        app.settings.appwrite.fallback?.apiKey.isNotEmpty ?? false;
 
     return AlertDialog(
       title: const Text('Appwrite connection'),
@@ -106,8 +154,9 @@ class _AppwriteDialogState extends State<AppwriteDialog> {
               Text(
                 'KM reads and updates the fleet table over the REST API with '
                 'the project id and an API key that can read and write rows '
-                '(rows.read, rows.write). The key is kept only in the local '
-                'settings file.',
+                '(rows.read, rows.write). When the primary project hits an '
+                'Appwrite limit, KM switches to the fallback clone. Keys are '
+                'kept only in the local settings file.',
                 style: Theme.of(context).textTheme.bodySmall?.copyWith(
                       color: scheme.onSurfaceVariant,
                       height: 1.45,
@@ -173,6 +222,81 @@ class _AppwriteDialogState extends State<AppwriteDialog> {
                       controller: _collection,
                       decoration: const InputDecoration(
                         labelText: 'Table id',
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+              const SizedBox(height: 20),
+              Text(
+                'Fallback project (optional — used on Appwrite limits)',
+                style: Theme.of(context).textTheme.titleSmall,
+              ),
+              const SizedBox(height: 10),
+              TextField(
+                controller: _fallbackEndpoint,
+                decoration: const InputDecoration(
+                  labelText: 'Fallback endpoint (blank = primary)',
+                  hintText: 'https://sgp.cloud.appwrite.io/v1',
+                ),
+              ),
+              const SizedBox(height: 12),
+              Row(
+                children: [
+                  Expanded(
+                    child: TextField(
+                      controller: _fallbackProject,
+                      decoration: const InputDecoration(
+                        labelText: 'Fallback project id',
+                      ),
+                    ),
+                  ),
+                  const SizedBox(width: 12),
+                  Expanded(
+                    child: TextField(
+                      controller: _fallbackKey,
+                      obscureText: !_showFallbackKey,
+                      style: const TextStyle(fontFamily: 'Consolas'),
+                      decoration: InputDecoration(
+                        labelText: 'Fallback API key',
+                        hintText: fallbackKeyMasked
+                            ? 'a key is saved'
+                            : 'standard_...',
+                        suffixIcon: IconButton(
+                          tooltip: _showFallbackKey
+                              ? 'Hide the key'
+                              : 'Show the key',
+                          icon: Icon(
+                            _showFallbackKey
+                                ? Icons.visibility_off_outlined
+                                : Icons.visibility_outlined,
+                          ),
+                          onPressed: () => setState(
+                            () => _showFallbackKey = !_showFallbackKey,
+                          ),
+                        ),
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+              const SizedBox(height: 12),
+              Row(
+                children: [
+                  Expanded(
+                    child: TextField(
+                      controller: _fallbackDatabase,
+                      decoration: const InputDecoration(
+                        labelText: 'Fallback database id (blank = primary)',
+                      ),
+                    ),
+                  ),
+                  const SizedBox(width: 12),
+                  Expanded(
+                    child: TextField(
+                      controller: _fallbackCollection,
+                      decoration: const InputDecoration(
+                        labelText: 'Fallback table id (blank = primary)',
                       ),
                     ),
                   ),
