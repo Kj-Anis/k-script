@@ -82,7 +82,7 @@ class FleetEvent {
   }
 
   /// Apply this change to a snapshot, returning the same instance when nothing
-  /// about the table changed (a heartbeat re-writing identical values).
+  /// about the table changed (a duplicate event for identical values).
   FleetSnapshot applyTo(FleetSnapshot snapshot) {
     if (kind == FleetEventKind.deleted) {
       return _without(snapshot);

@@ -164,7 +164,7 @@ void main() {
       expect(next.rows, hasLength(1));
     });
 
-    test('a repeated heartbeat keeps the same snapshot', () {
+    test('a duplicate update keeps the same snapshot', () {
       final snapshot = FleetSnapshot(
         rows: [row('a'), row('b')],
         total: 2,

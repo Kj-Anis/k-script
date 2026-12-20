@@ -65,7 +65,6 @@ class AppController extends ChangeNotifier {
   /// True while the Realtime socket is up, so the accounts page can show it.
   bool liveConnected = false;
 
-  Timer? _heartbeat;
   FleetRealtime? _realtime;
   StreamSubscription<FleetEvent>? _liveSubscription;
   bool _releaseLoginWarned = false;
@@ -170,7 +169,6 @@ class AppController extends ChangeNotifier {
   @override
   void dispose() {
     _stopLive();
-    _heartbeat?.cancel();
     super.dispose();
   }
 
@@ -384,9 +382,6 @@ class AppController extends ChangeNotifier {
       }
       return error;
     }
-    if (claims.isNotEmpty) {
-      _watchFleet();
-    }
     return error;
   }
 
@@ -434,26 +429,6 @@ class AppController extends ChangeNotifier {
         '$error',
       );
     }
-  }
-
-  /// Keep the claims fresh during a long run so another PC does not treat this
-  /// one as crashed while it is still working.
-  void _watchFleet() {
-    _heartbeat?.cancel();
-    _heartbeat = Timer.periodic(const Duration(minutes: 5), (_) {
-      if (!run.isRunning) {
-        _heartbeat?.cancel();
-        _heartbeat = null;
-        return;
-      }
-      unawaited(run.heartbeatFleet());
-    });
-    unawaited(
-      run.finished.whenComplete(() {
-        _heartbeat?.cancel();
-        _heartbeat = null;
-      }),
-    );
   }
 
   Future<TokenCheck> addToken(String token, {String note = 'manual'}) async {

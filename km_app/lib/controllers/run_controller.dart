@@ -243,27 +243,6 @@ class RunController extends ChangeNotifier {
     }
   }
 
-  /// Re-assert the claims of the accounts this run still holds, and report any
-  /// that another KM instance has taken over.
-  Future<void> heartbeatFleet() async {
-    final ledger = fleet;
-    final config = fleetConfig?.call();
-    if (ledger == null || config == null) {
-      return;
-    }
-    final held = [
-      for (final claim in _claims.values)
-        if (!_released.contains(claim.id)) claim,
-    ];
-    if (held.isEmpty) {
-      return;
-    }
-    final lost = await ledger.heartbeat(config, held);
-    for (final key in lost) {
-      logs.warning('fleet: $key was claimed by another KM instance.');
-    }
-  }
-
   /// Release every claim this run still holds. Accounts that ran out of quota
   /// or lost their token were already written back when that happened, so they
   /// are skipped through [_released].

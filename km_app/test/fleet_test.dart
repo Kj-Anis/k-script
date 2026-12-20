@@ -398,51 +398,6 @@ void main() {
     });
   });
 
-  group('heartbeat', () {
-    test('re-stamps the claim so a long run is not stolen', () async {
-      final setup = build([row('long')]);
-      final acquired = await setup.ledger.acquire(config);
-      final first = setup.source.rows.single.claimedAt;
-
-      setup.clock.advance(const Duration(hours: 2));
-      final lost = await setup.ledger.heartbeat(config, acquired.claims);
-
-      expect(lost, isEmpty);
-      final stored = setup.source.rows.single;
-      expect(stored.claimedAt!.isAfter(first!), isTrue);
-      expect(stored.claimedBy, 'DESKTOP-1');
-    });
-
-    test('never writes over a claim another PC took over', () async {
-      final setup = build([row('stolen')]);
-      final acquired = await setup.ledger.acquire(config);
-
-      // Another PC decided this claim was stale and started using the account.
-      final index = setup.source.rows.indexWhere(
-        (item) => item.login == 'stolen',
-      );
-      setup.source.rows[index] = setup.source.rows[index].copyWith(
-        claimedBy: 'DESKTOP-2',
-        claimedAt: setup.clock.nowUtc(),
-      );
-
-      final lost = await setup.ledger.heartbeat(config, acquired.claims);
-
-      expect(lost, ['stolen']);
-      expect(setup.source.rows[index].claimedBy, 'DESKTOP-2');
-    });
-
-    test('reports a claim whose row disappeared', () async {
-      final setup = build([row('gone')]);
-      final acquired = await setup.ledger.acquire(config);
-      setup.source.rows.clear();
-
-      final lost = await setup.ledger.heartbeat(config, acquired.claims);
-
-      expect(lost, ['gone']);
-    });
-  });
-
   group('publish', () {
     test('adds a local token once and reuses the row afterwards', () async {
       final setup = build([]);

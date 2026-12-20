@@ -331,44 +331,6 @@ class FleetLedger {
     );
   }
 
-  /// Re-assert a claim (called on a timer during a long run). Returns the ids
-  /// another instance now owns, so the caller can warn.
-  ///
-  /// The row is read first: if another PC took the account over while this one
-  /// looked crashed, the heartbeat must report the loss instead of writing its
-  /// own name back over that claim.
-  Future<List<String>> heartbeat(
-    AppwriteConfig config,
-    List<FleetClaim> claims,
-  ) async {
-    final lost = <String>[];
-    final now = clock.nowUtc();
-    for (final claim in claims) {
-      final connection = _connectionFor(config, claim);
-      try {
-        final current = await source.getRow(connection, claim.id);
-        if (current == null || current.claimedBy != machine) {
-          lost.add(claim.key);
-          continue;
-        }
-        await source.updateRow(connection, claim.id, {
-          FleetColumns.claimedBy: machine,
-          FleetColumns.claimedAt: isoStamp(now),
-        });
-        final fresh = await source.getRow(connection, claim.id);
-        if (fresh == null || fresh.claimedBy != machine) {
-          lost.add(claim.key);
-        }
-      } on Object catch (error) {
-        if (isAppwriteLimitError(error)) {
-          _markLimited(connection, error);
-        }
-        log('fleet: heartbeat for ${claim.key} failed: $error');
-      }
-    }
-    return lost;
-  }
-
   /// Give the account back after the run.
   Future<bool> release(
     AppwriteConfig config,

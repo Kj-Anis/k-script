@@ -172,11 +172,10 @@ The rules a run follows:
    `keepaliveMinutes` touches each codespace during the deploy pass and during
    the session hour so GitHub's default 30-minute idle timeout stays untouched
    but never stops it early.
-5. Re-read the row and re-write `claimedAt` every five minutes during a long
-   run; if another PC owns the row now, the heartbeat reports the loss instead
-   of writing this PC's name over that claim. A claim older than the *stale
-   claim* window (4 h by default, Settings → Fleet identity) is treated as
-   abandoned by a crashed PC and may be taken over.
+5. A claim older than the *stale claim* window (4 h by default, Settings →
+   Fleet identity) is treated as abandoned by a crashed PC and may be taken
+   over. An active row is kept until the local session-hour cycle or the
+   server-side 70-minute auto-release returns it to `inactive`.
 
 *Save to token file* copies the free, in-quota fleet accounts into the shared
 JSON so the CLI and the browser GUI see the same list; busy, suspended and
@@ -224,8 +223,8 @@ signed-in users. `wallet-actions` uses its own `executions.write` scope to
 schedule one `verify-tokens` execution at `startedAt + 70 min` (rounded up to
 Appwrite's minute precision). That execution releases only rows that are still
 `active`, still `claimedBy` the same machine and still on the same claim
-(`lastRunAt` matches `claimStamp`; the heartbeat refreshes `claimedAt` but not
-`lastRunAt`). The local session-hour cycle releases at the same ~70-minute
+(`lastRunAt` matches `claimStamp`, so a row released and re-claimed meanwhile
+is skipped). The local session-hour cycle releases at the same ~70-minute
 mark, so whichever fires first wins and the other is an idempotent skip. The
 source lives in `G:\AndroidStudioProjects\GitToken\functions\wallet-actions`
 and `...\verify-tokens`; both functions stay in place, with one new action and
@@ -262,7 +261,7 @@ stay behind the API key and that one account.
 `dart:io` (`connected` → `subscribe` → `event`), reconnects with a doubling
 delay and stops cleanly; `lib/models/fleet_event.dart` turns a frame into a row
 change and folds it into the snapshot on screen. A repeat event that carries the
-same values is ignored, so a heartbeat does not rebuild the table.
+same values is ignored, so the table is not rebuilt.
 
 Tokens are never printed: every log line and label goes through
 `maskToken()`.

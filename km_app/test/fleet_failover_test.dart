@@ -1,6 +1,6 @@
 /// Multi-project fallback: when one Appwrite project answers with a plan,
 /// quota or rate limit the ledger moves to the cloned fallback project, and
-/// each claim remembers which project it came from for heartbeat/release.
+/// each claim remembers which project it came from for release.
 library;
 
 import 'package:flutter_test/flutter_test.dart';
@@ -219,7 +219,7 @@ void main() {
     );
   });
 
-  test('heartbeat and release go back to the project each claim came from', () async {
+  test('release goes back to the project each claim came from', () async {
     final t = setup();
     t.source.failClaimKeys.add('proj1:b');
     final config = withFallback('proj1', 'proj2');
@@ -228,13 +228,6 @@ void main() {
     t.source.calls.clear();
     t.clock.advance(const Duration(hours: 1));
 
-    final lost = await t.ledger.heartbeat(config, acquired.claims);
-    expect(lost, isEmpty);
-    expect(t.source.calls, contains('update:proj1:a'));
-    expect(t.source.calls, contains('update:proj2:b'));
-    expect(t.source.calls, contains('update:proj2:c'));
-
-    t.source.calls.clear();
     await t.ledger.releaseAll(config, acquired.claims, FleetOutcome.done);
     expect(t.source.calls, contains('update:proj1:a'));
     expect(t.source.calls, contains('update:proj2:b'));

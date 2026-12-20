@@ -66,7 +66,7 @@ class FleetRow {
   bool get isFree => status == FleetStatus.inactive && hasToken;
 
   /// True when both rows carry exactly the same values. Used to skip a rebuild
-  /// when Realtime pushes a heartbeat that changed nothing.
+  /// when Realtime repeats a row unchanged.
   bool sameAs(FleetRow other) =>
       id == other.id &&
       login == other.login &&
