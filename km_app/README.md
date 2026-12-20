@@ -200,7 +200,11 @@ verified against GitHub first, then published as a new row.
 * A PC that crashes mid-run leaves `status = active` behind. The next PC takes
   the row over only after the stale window, and only then.
 * Every claim is given back after its session-hour cycle and in a `finally`
-  when the run ends, so an account is never held past its cycle/run.
+  when the run ends, so an account is never held past its cycle/run. The one
+  exception is Stop while a codespace is already entered: that row is left
+  `active` (its codespace is still running on GitHub) and the server-side
+  70-minute timer returns it to `inactive`; claims that never entered a
+  codespace are released immediately.
 
 ### Server-side 70-minute auto-release (per account, from codespace start)
 
@@ -225,8 +229,13 @@ Appwrite's minute precision). That execution releases only rows that are still
 `active`, still `claimedBy` the same machine and still on the same claim
 (`lastRunAt` matches `claimStamp`, so a row released and re-claimed meanwhile
 is skipped). The local session-hour cycle releases at the same ~70-minute
-mark, so whichever fires first wins and the other is an idempotent skip. The
-source lives in `G:\AndroidStudioProjects\GitToken\functions\wallet-actions`
+mark, so whichever fires first wins and the other is an idempotent skip. When
+the user presses Stop, rows whose codespaces were already entered are not
+rewritten to `inactive`; they stay held until this server timer fires (or the
+4-hour stale window, if the timer could not be queued). The timer is queued the
+moment a codespace is entered, even if the pipeline fails or is stopped before
+it finishes. The source lives in
+`G:\AndroidStudioProjects\GitToken\functions\wallet-actions`
 and `...\verify-tokens`. Both functions are deployed on Token-1, the active
 primary project, with the read-only `km-fleet` user (listed in
 `FLEET_USER_IDS`) as the fleet login. Any fallback project used for claims needs

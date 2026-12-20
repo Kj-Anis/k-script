@@ -18,6 +18,7 @@ import 'package:km_app/models/gap.dart';
 import 'package:km_app/models/pipeline_config.dart';
 import 'package:km_app/models/run_mode.dart';
 import 'package:km_app/services/fleet_ledger.dart';
+import 'package:km_app/services/gh_runner.dart';
 import 'package:km_app/services/quota_store.dart';
 
 import 'support/fakes.dart';
@@ -232,5 +233,75 @@ void main() {
     final stored = setup.source.rows.single;
     expect(stored.claimedBy, isEmpty);
     expect(stored.lastResult, contains('suspended'));
+  });
+
+  test('stop after entering a codespace leaves it active and frees the rest',
+      () async {
+    final clock = FakeClock();
+    final source = MemoryFleetSource([
+      FleetRow(id: 'a', login: 'a', token: 'ghp_a'),
+      FleetRow(id: 'b', login: 'b', token: 'ghp_b'),
+    ]);
+    final ledger = FleetLedger(
+      source: source,
+      clock: clock,
+      log: (_) {},
+      machine: 'DESKTOP-1',
+    );
+    final initial = await ledger.acquire(config, limit: 2);
+    expect(initial.claims.map((claim) => claim.id), ['a', 'b']);
+
+    final api = FakeApi(current: codespace(name: 'cs1', idle: 30));
+    final logs = LogsController(clock: clock);
+    final run = RunController(
+      api: api,
+      probe: FakeProbe(),
+      quota: QuotaStore.inDirectory(dir.path, clock),
+      logs: logs,
+      clock: InternetClock(clock),
+    );
+    run.fleet = ledger;
+    run.fleetConfig = () => config;
+    // The codespace is entered, then Stop arrives while the pipeline is still
+    // waiting for SSH, so the pass never returns an ok result for this row.
+    run.ghRunnerFactory = (_, _) => FakeGh()
+      ..responder = (script) async => script.contains('echo ready')
+          ? const GhResult(1, '', 'not ready')
+          : null;
+    final started = <String>[];
+    run.onAccountStarted = (claim, enteredAt) async {
+      started.add(claim.id);
+      run.stop();
+    };
+
+    expect(
+      await run.start(
+        mode: RunMode.deploy,
+        accounts: initial.claims.map((claim) => claim.account).toList(),
+        config: cycleConfig(accountLimit: 2),
+        ghPath: 'gh',
+        fleetClaims: initial.claims,
+      ),
+      isNull,
+    );
+    await run.finished;
+
+    expect(started, ['a'], reason: 'the server timer is queued at entry');
+    final entered = source.rows.firstWhere((item) => item.id == 'a');
+    expect(
+      entered.status,
+      FleetStatus.active,
+      reason: 'codespace a is still running and must not be rewritten',
+    );
+    expect(entered.claimedBy, 'DESKTOP-1');
+    expect(entered.claimedAt, isNotNull);
+    expect(entered.lastResult, isNot(contains('stopped')));
+    expect(logs.text, contains('a stays active'));
+
+    final notEntered = source.rows.firstWhere((item) => item.id == 'b');
+    expect(notEntered.status, FleetStatus.inactive);
+    expect(notEntered.claimedBy, isEmpty);
+    expect(notEntered.claimedAt, isNull);
+    expect(notEntered.lastResult, contains('stopped'));
   });
 }

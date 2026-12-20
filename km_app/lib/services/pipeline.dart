@@ -29,6 +29,7 @@ class Pipeline {
     required this.probe,
     required this.config,
     required this.runtime,
+    this.onEntered,
     this.compose = composeText,
     this.container = defaultContainer,
   });
@@ -40,6 +41,11 @@ class Pipeline {
   final RunRuntime runtime;
   final String compose;
   final String container;
+
+  /// Called as soon as the codespace is running and the pipeline enters it,
+  /// before the SSH/deploy steps; a later stop or failure must not hide that
+  /// the codespace has already started.
+  final void Function(DateTime enteredAt, String codespace)? onEntered;
 
   Future<PipelineResult> run(Account account) async {
     final token = account.token;
@@ -93,6 +99,7 @@ class Pipeline {
 
     codespace = await _ensureAvailable(token, codespace);
     final enteredAt = runtime.nowUtc();
+    onEntered?.call(enteredAt, name);
     runtime.log('codespace is ${codespace.state.label}; waiting for ssh ...');
     await _waitSsh(
       token,

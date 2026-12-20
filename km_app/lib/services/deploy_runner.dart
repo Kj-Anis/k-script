@@ -61,6 +61,14 @@ typedef PassProgress = void Function({
 /// Called after each account finishes, so the dashboard table can update.
 typedef PassResult = void Function(Account account, PipelineResult result);
 
+/// Called as soon as an account's codespace has been entered, even if the
+/// pipeline is stopped or fails before it returns a result.
+typedef PassEntered = void Function(
+  Account account,
+  DateTime enteredAt,
+  String codespace,
+);
+
 class DeployRunner {
   DeployRunner({
     required this.api,
@@ -72,6 +80,7 @@ class DeployRunner {
     required this.log,
     this.onProgress,
     this.onResult,
+    this.onEntered,
   });
 
   final CodespaceApi api;
@@ -83,6 +92,7 @@ class DeployRunner {
   final LogSink log;
   final PassProgress? onProgress;
   final PassResult? onResult;
+  final PassEntered? onEntered;
 
   Future<DeploySummary> runPass(List<Account> accounts) async {
     final total = accounts.length;
@@ -184,6 +194,10 @@ class DeployRunner {
       probe: probe,
       config: config,
       runtime: accountLog,
+      onEntered: onEntered == null
+          ? null
+          : (enteredAt, codespace) =>
+              onEntered!(account, enteredAt, codespace),
     );
 
     var attempt = 1;

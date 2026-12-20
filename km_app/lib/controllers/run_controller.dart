@@ -74,6 +74,7 @@ class RunController extends ChangeNotifier {
   final Map<String, FleetClaim> _claims = <String, FleetClaim>{};
   final Set<String> _released = <String>{};
   final Set<String> _suspended = <String>{};
+  final Set<String> _started = <String>{};
   Completer<void>? _finished;
 
   RunStatus _status = RunStatus.idle;
@@ -146,6 +147,7 @@ class RunController extends ChangeNotifier {
       ..addEntries(fleetClaims.map((claim) => MapEntry(claim.key, claim)));
     _released.clear();
     _suspended.clear();
+    _started.clear();
     _finished = Completer<void>();
     _progress = RunProgress(
       total: accounts.length,
@@ -246,6 +248,12 @@ class RunController extends ChangeNotifier {
   /// Release every claim this run still holds. Accounts that ran out of quota
   /// or lost their token were already written back when that happened, so they
   /// are skipped through [_released].
+  ///
+  /// When the run is stopped, a claim whose codespace has already been entered
+  /// is deliberately left `active`: the codespace is still running on GitHub,
+  /// so another PC must not claim the row. Its server-side 70-minute timer (or
+  /// the stale window if that timer could not be queued) returns it to
+  /// `inactive` later. Claims that never entered a codespace are released now.
   Future<void> _releaseRemaining() async {
     final ledger = fleet;
     final config = fleetConfig?.call();
@@ -255,12 +263,21 @@ class RunController extends ChangeNotifier {
     ];
     if (ledger == null || config == null) {
       _claims.clear();
+      _started.clear();
       return;
     }
-    final outcome = _status == RunStatus.stopped || _status == RunStatus.stopping
-        ? FleetOutcome.stopped
-        : FleetOutcome.done;
+    final stopping =
+        _status == RunStatus.stopped || _status == RunStatus.stopping;
+    final leavingStarted = stopping || _status == RunStatus.failed;
+    final outcome = stopping ? FleetOutcome.stopped : FleetOutcome.done;
     for (final claim in pending) {
+      if (leavingStarted && _started.contains(claim.id)) {
+        logs.info(
+          'fleet: ${claim.key} stays active (codespace already started); '
+          'the server auto-release will return it to inactive.',
+        );
+        continue;
+      }
       _released.add(claim.id);
       await ledger.release(
         config,
@@ -270,6 +287,7 @@ class RunController extends ChangeNotifier {
       );
     }
     _claims.clear();
+    _started.clear();
   }
 
   /// Write one account's fate back to the shared table straight away, so
@@ -313,7 +331,8 @@ class RunController extends ChangeNotifier {
 
   /// Give back anything still held after the cycle (for example a deploy that
   /// failed before a codespace was entered), so no row stays active while the
-  /// next scan looks for eligible accounts.
+  /// next scan looks for eligible accounts. A row whose codespace was entered
+  /// but never finished its cycle stays active for the server timer.
   Future<void> _releaseCycleRemainder() async {
     final ledger = fleet;
     final config = fleetConfig?.call();
@@ -326,6 +345,13 @@ class RunController extends ChangeNotifier {
         if (!_released.contains(claim.id)) claim,
     ];
     for (final claim in pending) {
+      if (_started.contains(claim.id)) {
+        logs.info(
+          'fleet: ${claim.key} stays active (codespace already started); '
+          'the server auto-release will return it to inactive.',
+        );
+        continue;
+      }
       _released.add(claim.id);
       await ledger.release(
         config,
@@ -450,6 +476,7 @@ class RunController extends ChangeNotifier {
         },
         onResult: (account, result) =>
             _notePassResult(account, result, config),
+        onEntered: _markAccountEntered,
       );
 
       // While a long deploy pass is still starting later accounts, touch the
@@ -551,6 +578,7 @@ class RunController extends ChangeNotifier {
         _claims.clear();
         _released.clear();
         _suspended.clear();
+        _started.clear();
       }
 
       if (!endless && loopIndex >= config.loops) {
@@ -673,6 +701,32 @@ class RunController extends ChangeNotifier {
     );
   }
 
+  /// Called the moment an account's codespace has been entered, so the row is
+  /// protected from an early release and the server-side 70-minute auto-release
+  /// is queued from that moment. Runs even if the pipeline is stopped or fails
+  /// afterwards.
+  void _markAccountEntered(Account account, DateTime enteredAt, String _) {
+    final claim = _claims[account.key];
+    if (claim == null || _released.contains(claim.id)) {
+      return;
+    }
+    if (!_started.add(claim.id)) {
+      return;
+    }
+    final started = onAccountStarted;
+    if (started == null) {
+      return;
+    }
+    unawaited(
+      started(claim, enteredAt).catchError((Object error) {
+        logs.warning(
+          'fleet: could not schedule the server auto-release for '
+          '${account.label}: $error',
+        );
+      }),
+    );
+  }
+
   void _notePassResult(
     Account account,
     PipelineResult result,
@@ -691,19 +745,6 @@ class RunController extends ChangeNotifier {
         row.next = result.enteredAt!.add(Duration(
           milliseconds: (config.stopDelayMinutes * 60000).round(),
         ));
-        final claim = _claims[account.key];
-        final started = onAccountStarted;
-        if (claim != null && started != null && !_released.contains(claim.id)) {
-          final enteredAt = result.enteredAt!;
-          unawaited(
-            started(claim, enteredAt).catchError((Object error) {
-              logs.warning(
-                'fleet: could not schedule the server auto-release for '
-                '${account.label}: $error',
-              );
-            }),
-          );
-        }
       }
     } else if (result.suspended) {
       _suspended.add(account.key);
