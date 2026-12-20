@@ -32,6 +32,10 @@ const builtInWithChain = FleetDefaults(
   fallback2ApiKey: 'key-3',
   fallback3ProjectId: 'proj-4',
   fallback3ApiKey: 'key-4',
+  fallback4ProjectId: 'proj-5',
+  fallback4ApiKey: 'key-5',
+  fallback5ProjectId: 'proj-6',
+  fallback5ApiKey: 'key-6',
 );
 
 const noDefaults = FleetDefaults();
@@ -181,16 +185,16 @@ void main() {
       expect(filled.appwrite.fallback?.projectId, 'proj-backup');
     });
 
-    test('a build with three fallback projects embeds the full chain', () {
+    test('a build with five fallback projects embeds the full chain', () {
       final settings = builtInWithChain.fresh();
 
       expect(
         settings.appwrite.usableFallbacks.map((item) => item.projectId),
-        ['proj-2', 'proj-3', 'proj-4'],
+        ['proj-2', 'proj-3', 'proj-4', 'proj-5', 'proj-6'],
       );
       expect(
         settings.appwrite.usableFallbacks.map((item) => item.apiKey),
-        ['key-2', 'key-3', 'key-4'],
+        ['key-2', 'key-3', 'key-4', 'key-5', 'key-6'],
       );
       expect(
         settings.appwrite.usableFallbacks.every(
@@ -225,7 +229,7 @@ void main() {
 
       expect(
         filled.appwrite.usableFallbacks.map((item) => item.projectId),
-        ['proj-2', 'proj-3', 'proj-4'],
+        ['proj-2', 'proj-3', 'proj-4', 'proj-5', 'proj-6'],
       );
       expect(filled.appwrite.fallback?.apiKey, 'custom-2');
     });

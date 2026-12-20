@@ -38,6 +38,16 @@ class FleetDefaults {
     this.fallback3ApiKey = '',
     this.fallback3DatabaseId = '',
     this.fallback3CollectionId = '',
+    this.fallback4Endpoint = '',
+    this.fallback4ProjectId = '',
+    this.fallback4ApiKey = '',
+    this.fallback4DatabaseId = '',
+    this.fallback4CollectionId = '',
+    this.fallback5Endpoint = '',
+    this.fallback5ProjectId = '',
+    this.fallback5ApiKey = '',
+    this.fallback5DatabaseId = '',
+    this.fallback5CollectionId = '',
   });
 
   /// Projects that older builds embedded. Settings that still point at one of
@@ -94,6 +104,32 @@ class FleetDefaults {
     fallback3CollectionId: String.fromEnvironment(
       'KM_APPWRITE_FALLBACK3_TABLE',
     ),
+    fallback4Endpoint: String.fromEnvironment(
+      'KM_APPWRITE_FALLBACK4_ENDPOINT',
+    ),
+    fallback4ProjectId: String.fromEnvironment(
+      'KM_APPWRITE_FALLBACK4_PROJECT',
+    ),
+    fallback4ApiKey: String.fromEnvironment('KM_APPWRITE_FALLBACK4_KEY'),
+    fallback4DatabaseId: String.fromEnvironment(
+      'KM_APPWRITE_FALLBACK4_DATABASE',
+    ),
+    fallback4CollectionId: String.fromEnvironment(
+      'KM_APPWRITE_FALLBACK4_TABLE',
+    ),
+    fallback5Endpoint: String.fromEnvironment(
+      'KM_APPWRITE_FALLBACK5_ENDPOINT',
+    ),
+    fallback5ProjectId: String.fromEnvironment(
+      'KM_APPWRITE_FALLBACK5_PROJECT',
+    ),
+    fallback5ApiKey: String.fromEnvironment('KM_APPWRITE_FALLBACK5_KEY'),
+    fallback5DatabaseId: String.fromEnvironment(
+      'KM_APPWRITE_FALLBACK5_DATABASE',
+    ),
+    fallback5CollectionId: String.fromEnvironment(
+      'KM_APPWRITE_FALLBACK5_TABLE',
+    ),
   );
 
   final String endpoint;
@@ -118,6 +154,16 @@ class FleetDefaults {
   final String fallback3ApiKey;
   final String fallback3DatabaseId;
   final String fallback3CollectionId;
+  final String fallback4Endpoint;
+  final String fallback4ProjectId;
+  final String fallback4ApiKey;
+  final String fallback4DatabaseId;
+  final String fallback4CollectionId;
+  final String fallback5Endpoint;
+  final String fallback5ProjectId;
+  final String fallback5ApiKey;
+  final String fallback5DatabaseId;
+  final String fallback5CollectionId;
 
   /// True when the build carries everything needed to read and write the
   /// table (all five connection fields).
@@ -134,7 +180,9 @@ class FleetDefaults {
   bool get hasFallback =>
       _hasProject(fallbackProjectId, fallbackApiKey) ||
       _hasProject(fallback2ProjectId, fallback2ApiKey) ||
-      _hasProject(fallback3ProjectId, fallback3ApiKey);
+      _hasProject(fallback3ProjectId, fallback3ApiKey) ||
+      _hasProject(fallback4ProjectId, fallback4ApiKey) ||
+      _hasProject(fallback5ProjectId, fallback5ApiKey);
 
   /// True when the build can open the Realtime session.
   bool get hasLogin =>
@@ -178,21 +226,37 @@ class FleetDefaults {
     if (!hasFallback) {
       return null;
     }
-    final third = _fallbackConfig(
+    var next = _fallbackConfig(
+      endpointValue: fallback5Endpoint,
+      projectIdValue: fallback5ProjectId,
+      apiKeyValue: fallback5ApiKey,
+      databaseIdValue: fallback5DatabaseId,
+      collectionIdValue: fallback5CollectionId,
+      next: null,
+    );
+    next = _fallbackConfig(
+      endpointValue: fallback4Endpoint,
+      projectIdValue: fallback4ProjectId,
+      apiKeyValue: fallback4ApiKey,
+      databaseIdValue: fallback4DatabaseId,
+      collectionIdValue: fallback4CollectionId,
+      next: next,
+    );
+    next = _fallbackConfig(
       endpointValue: fallback3Endpoint,
       projectIdValue: fallback3ProjectId,
       apiKeyValue: fallback3ApiKey,
       databaseIdValue: fallback3DatabaseId,
       collectionIdValue: fallback3CollectionId,
-      next: null,
+      next: next,
     );
-    final second = _fallbackConfig(
+    next = _fallbackConfig(
       endpointValue: fallback2Endpoint,
       projectIdValue: fallback2ProjectId,
       apiKeyValue: fallback2ApiKey,
       databaseIdValue: fallback2DatabaseId,
       collectionIdValue: fallback2CollectionId,
-      next: third,
+      next: next,
     );
     return _fallbackConfig(
       endpointValue: fallbackEndpoint,
@@ -200,7 +264,7 @@ class FleetDefaults {
       apiKeyValue: fallbackApiKey,
       databaseIdValue: fallbackDatabaseId,
       collectionIdValue: fallbackCollectionId,
-      next: second,
+      next: next,
     );
   }
 
