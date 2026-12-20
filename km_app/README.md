@@ -227,8 +227,10 @@ Appwrite's minute precision). That execution releases only rows that are still
 is skipped). The local session-hour cycle releases at the same ~70-minute
 mark, so whichever fires first wins and the other is an idempotent skip. The
 source lives in `G:\AndroidStudioProjects\GitToken\functions\wallet-actions`
-and `...\verify-tokens`; both functions stay in place, with one new action and
-one new scheduled mode.
+and `...\verify-tokens`. Both functions are deployed on Token-1, the active
+primary project, with the read-only `km-fleet` user (listed in
+`FLEET_USER_IDS`) as the fleet login. Any fallback project used for claims needs
+the same two functions deployed there too.
 
 `test/fleet_claim_test.dart` starts a local stand-in for the TablesDB API and
 runs two claims concurrently: it asserts one winner, one `null`, one applied
@@ -251,7 +253,7 @@ so rows created later inherit it:
 
 ```
 rowSecurity: false
-permissions: ["read(\"user:km-fleet-2\")"]
+permissions: ["read(\"user:km-fleet\")"]
 ```
 
 Nothing else may read the table: there is no `any`/`users` role, so the tokens
