@@ -28,6 +28,16 @@ class FleetDefaults {
     this.fallbackApiKey = '',
     this.fallbackDatabaseId = '',
     this.fallbackCollectionId = '',
+    this.fallback2Endpoint = '',
+    this.fallback2ProjectId = '',
+    this.fallback2ApiKey = '',
+    this.fallback2DatabaseId = '',
+    this.fallback2CollectionId = '',
+    this.fallback3Endpoint = '',
+    this.fallback3ProjectId = '',
+    this.fallback3ApiKey = '',
+    this.fallback3DatabaseId = '',
+    this.fallback3CollectionId = '',
   });
 
   /// Projects that older builds embedded. Settings that still point at one of
@@ -58,6 +68,32 @@ class FleetDefaults {
     fallbackCollectionId: String.fromEnvironment(
       'KM_APPWRITE_FALLBACK_TABLE',
     ),
+    fallback2Endpoint: String.fromEnvironment(
+      'KM_APPWRITE_FALLBACK2_ENDPOINT',
+    ),
+    fallback2ProjectId: String.fromEnvironment(
+      'KM_APPWRITE_FALLBACK2_PROJECT',
+    ),
+    fallback2ApiKey: String.fromEnvironment('KM_APPWRITE_FALLBACK2_KEY'),
+    fallback2DatabaseId: String.fromEnvironment(
+      'KM_APPWRITE_FALLBACK2_DATABASE',
+    ),
+    fallback2CollectionId: String.fromEnvironment(
+      'KM_APPWRITE_FALLBACK2_TABLE',
+    ),
+    fallback3Endpoint: String.fromEnvironment(
+      'KM_APPWRITE_FALLBACK3_ENDPOINT',
+    ),
+    fallback3ProjectId: String.fromEnvironment(
+      'KM_APPWRITE_FALLBACK3_PROJECT',
+    ),
+    fallback3ApiKey: String.fromEnvironment('KM_APPWRITE_FALLBACK3_KEY'),
+    fallback3DatabaseId: String.fromEnvironment(
+      'KM_APPWRITE_FALLBACK3_DATABASE',
+    ),
+    fallback3CollectionId: String.fromEnvironment(
+      'KM_APPWRITE_FALLBACK3_TABLE',
+    ),
   );
 
   final String endpoint;
@@ -72,6 +108,16 @@ class FleetDefaults {
   final String fallbackApiKey;
   final String fallbackDatabaseId;
   final String fallbackCollectionId;
+  final String fallback2Endpoint;
+  final String fallback2ProjectId;
+  final String fallback2ApiKey;
+  final String fallback2DatabaseId;
+  final String fallback2CollectionId;
+  final String fallback3Endpoint;
+  final String fallback3ProjectId;
+  final String fallback3ApiKey;
+  final String fallback3DatabaseId;
+  final String fallback3CollectionId;
 
   /// True when the build carries everything needed to read and write the
   /// table (all five connection fields).
@@ -82,48 +128,109 @@ class FleetDefaults {
       databaseId.trim().isNotEmpty &&
       collectionId.trim().isNotEmpty;
 
+  bool _hasProject(String id, String key) =>
+      id.trim().isNotEmpty && key.trim().isNotEmpty;
+
   bool get hasFallback =>
-      fallbackProjectId.trim().isNotEmpty && fallbackApiKey.trim().isNotEmpty;
+      _hasProject(fallbackProjectId, fallbackApiKey) ||
+      _hasProject(fallback2ProjectId, fallback2ApiKey) ||
+      _hasProject(fallback3ProjectId, fallback3ApiKey);
 
   /// True when the build can open the Realtime session.
   bool get hasLogin =>
       fleetEmail.trim().isNotEmpty && fleetPassword.isNotEmpty;
 
-  /// The fallback table connection this build was compiled with, or null when
-  /// no fallback project was embedded. Endpoint/database/table default to the
-  /// primary connection when only the project id and key were given.
+  String get _primaryEndpoint => endpoint.trim().isEmpty
+      ? 'https://cloud.appwrite.io/v1'
+      : endpoint.trim();
+
+  AppwriteConfig? _fallbackConfig({
+    required String endpointValue,
+    required String projectIdValue,
+    required String apiKeyValue,
+    required String databaseIdValue,
+    required String collectionIdValue,
+    required AppwriteConfig? next,
+  }) {
+    if (!_hasProject(projectIdValue, apiKeyValue)) {
+      return null;
+    }
+    return AppwriteConfig(
+      endpoint: endpointValue.trim().isEmpty
+          ? _primaryEndpoint
+          : endpointValue.trim(),
+      projectId: projectIdValue.trim(),
+      apiKey: apiKeyValue.trim(),
+      databaseId: databaseIdValue.trim().isEmpty
+          ? databaseId.trim()
+          : databaseIdValue.trim(),
+      collectionId: collectionIdValue.trim().isEmpty
+          ? collectionId.trim()
+          : collectionIdValue.trim(),
+      fallback: next,
+    );
+  }
+
+  /// The fallback chain this build was compiled with, or null when no fallback
+  /// project was embedded. Endpoint/database/table default to the primary
+  /// connection when only the project id and key were given.
   AppwriteConfig? get fallbackAppwrite {
     if (!hasFallback) {
       return null;
     }
-    return AppwriteConfig(
-      endpoint: fallbackEndpoint.trim().isEmpty
-          ? (endpoint.trim().isEmpty
-                ? 'https://cloud.appwrite.io/v1'
-                : endpoint.trim())
-          : fallbackEndpoint.trim(),
-      projectId: fallbackProjectId.trim(),
-      apiKey: fallbackApiKey.trim(),
-      databaseId: fallbackDatabaseId.trim().isEmpty
-          ? databaseId.trim()
-          : fallbackDatabaseId.trim(),
-      collectionId: fallbackCollectionId.trim().isEmpty
-          ? collectionId.trim()
-          : fallbackCollectionId.trim(),
+    final third = _fallbackConfig(
+      endpointValue: fallback3Endpoint,
+      projectIdValue: fallback3ProjectId,
+      apiKeyValue: fallback3ApiKey,
+      databaseIdValue: fallback3DatabaseId,
+      collectionIdValue: fallback3CollectionId,
+      next: null,
+    );
+    final second = _fallbackConfig(
+      endpointValue: fallback2Endpoint,
+      projectIdValue: fallback2ProjectId,
+      apiKeyValue: fallback2ApiKey,
+      databaseIdValue: fallback2DatabaseId,
+      collectionIdValue: fallback2CollectionId,
+      next: third,
+    );
+    return _fallbackConfig(
+      endpointValue: fallbackEndpoint,
+      projectIdValue: fallbackProjectId,
+      apiKeyValue: fallbackApiKey,
+      databaseIdValue: fallbackDatabaseId,
+      collectionIdValue: fallbackCollectionId,
+      next: second,
     );
   }
 
-  /// The table connection this build was compiled with (primary + fallback).
+  /// The table connection this build was compiled with (primary + fallbacks).
   AppwriteConfig get appwrite => AppwriteConfig(
-    endpoint: endpoint.trim().isEmpty
-        ? 'https://cloud.appwrite.io/v1'
-        : endpoint.trim(),
+    endpoint: _primaryEndpoint,
     projectId: projectId.trim(),
     apiKey: apiKey.trim(),
     databaseId: databaseId.trim(),
     collectionId: collectionId.trim(),
     fallback: fallbackAppwrite,
   );
+
+  AppwriteConfig? _mergeFallback(
+    AppwriteConfig? current,
+    AppwriteConfig? embedded,
+  ) {
+    if (embedded == null) {
+      return current;
+    }
+    if (current == null || current.isBlank) {
+      return embedded;
+    }
+    if (current.projectId.trim() == embedded.projectId.trim()) {
+      return current.copyWith(
+        fallback: _mergeFallback(current.fallback, embedded.fallback),
+      );
+    }
+    return current;
+  }
 
   /// What a PC with no `settings.json` starts from: the embedded table, and
   /// Realtime on when the build also carries the fleet login.
@@ -160,11 +267,13 @@ class FleetDefaults {
       }
     } else if (hasTable && hasFallback) {
       final current = next.appwrite;
-      if (current.projectId.trim() == projectId.trim() &&
-          !current.hasUsableFallback) {
-        next = next.copyWith(
-          appwrite: current.copyWith(fallback: fallbackAppwrite),
+      if (current.projectId.trim() == projectId.trim()) {
+        final merged = current.copyWith(
+          fallback: _mergeFallback(current.fallback, appwrite.fallback),
         );
+        if (!merged.sameAs(current)) {
+          next = next.copyWith(appwrite: merged);
+        }
       }
     }
     if (hasLogin) {

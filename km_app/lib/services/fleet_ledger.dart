@@ -64,16 +64,12 @@ class FleetLedger {
       '${config.normalizedEndpoint}|${config.projectId.trim()}|'
       '${config.databaseId.trim()}|${config.collectionId.trim()}';
 
-  /// Primary plus its usable fallback, in try order, with each one stripped of
-  /// its own fallback chain so a concrete request never recurses.
-  List<AppwriteConfig> _connections(AppwriteConfig config) {
-    final all = <AppwriteConfig>[config.detached()];
-    final backup = config.fallback;
-    if (backup != null && backup.isConfigured) {
-      all.add(backup.detached());
-    }
-    return all;
-  }
+  /// Primary plus its usable fallback chain, in try order, with each one
+  /// stripped of its own fallback chain so a concrete request never recurses.
+  List<AppwriteConfig> _connections(AppwriteConfig config) => [
+    config.detached(),
+    ...config.usableFallbacks,
+  ];
 
   /// Connections that are not inside their limit cooldown. When every project
   /// is cooling down, all are retried in order rather than failing locally.

@@ -58,7 +58,38 @@ class AppwriteConfig {
       databaseId.trim().isEmpty &&
       collectionId.trim().isEmpty;
 
-  bool get hasUsableFallback => fallback != null && fallback!.isConfigured;
+  /// Fallback connections in try order, walked through the nested chain so a
+  /// primary can have more than one fallback project. Blank entries are skipped.
+  List<AppwriteConfig> get fallbackChain {
+    final chain = <AppwriteConfig>[];
+    var current = fallback;
+    var guard = 0;
+    while (current != null && guard < 16) {
+      if (!current.isBlank) {
+        chain.add(current);
+      }
+      current = current.fallback;
+      guard += 1;
+    }
+    return chain;
+  }
+
+  /// Configured fallback connections ready to use, without nested chains.
+  List<AppwriteConfig> get usableFallbacks => [
+    for (final item in fallbackChain)
+      if (item.isConfigured) item.detached(),
+  ];
+
+  bool get hasUsableFallback => usableFallbacks.isNotEmpty;
+
+  /// ` → projB → projC` for UI subtitles; empty when no fallback is set.
+  String get fallbackProjectLabel {
+    final ids = [
+      for (final item in usableFallbacks)
+        if (item.projectId.trim().isNotEmpty) item.projectId.trim(),
+    ];
+    return ids.isEmpty ? '' : ' → ${ids.join(' → ')}';
+  }
 
   /// This connection without its fallback chain, suitable for a single claim's
   /// write-back target.

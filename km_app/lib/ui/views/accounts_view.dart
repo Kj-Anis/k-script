@@ -190,7 +190,7 @@ class _AccountsViewState extends State<AccountsView> {
                                   : (app.settings.appwrite.isConfigured
                                       ? '${app.settings.appwrite.normalizedEndpoint} · '
                                           'project ${app.settings.appwrite.projectId}'
-                                          '${app.settings.appwrite.hasUsableFallback ? ' → ${app.settings.appwrite.fallback!.projectId}' : ''} · '
+                                          '${app.settings.appwrite.fallbackProjectLabel} · '
                                           'database ${app.settings.appwrite.databaseId} · '
                                           'table ${app.settings.appwrite.collectionId}'
                                       : 'The Appwrite connection is not configured yet.'),

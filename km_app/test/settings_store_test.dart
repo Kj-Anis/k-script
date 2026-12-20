@@ -20,6 +20,20 @@ const builtIn = FleetDefaults(
   fleetPassword: 'embedded-password',
 );
 
+const builtInWithChain = FleetDefaults(
+  endpoint: 'https://sgp.cloud.appwrite.io/v1',
+  projectId: 'proj',
+  apiKey: 'embedded-key',
+  databaseId: 'git_token',
+  collectionId: 'github_accounts',
+  fallbackProjectId: 'proj-2',
+  fallbackApiKey: 'key-2',
+  fallback2ProjectId: 'proj-3',
+  fallback2ApiKey: 'key-3',
+  fallback3ProjectId: 'proj-4',
+  fallback3ApiKey: 'key-4',
+);
+
 const noDefaults = FleetDefaults();
 
 const builtInWithFallback = FleetDefaults(
@@ -165,6 +179,55 @@ void main() {
 
       expect(filled.appwrite.apiKey, 'mine');
       expect(filled.appwrite.fallback?.projectId, 'proj-backup');
+    });
+
+    test('a build with three fallback projects embeds the full chain', () {
+      final settings = builtInWithChain.fresh();
+
+      expect(
+        settings.appwrite.usableFallbacks.map((item) => item.projectId),
+        ['proj-2', 'proj-3', 'proj-4'],
+      );
+      expect(
+        settings.appwrite.usableFallbacks.map((item) => item.apiKey),
+        ['key-2', 'key-3', 'key-4'],
+      );
+      expect(
+        settings.appwrite.usableFallbacks.every(
+          (item) =>
+              item.endpoint == 'https://sgp.cloud.appwrite.io/v1' &&
+              item.databaseId == 'git_token' &&
+              item.collectionId == 'github_accounts',
+        ),
+        isTrue,
+      );
+    });
+
+    test('fill appends missing deeper fallbacks to an existing chain', () {
+      final existing = AppSettings(
+        appwrite: AppwriteConfig(
+          endpoint: 'https://sgp.cloud.appwrite.io/v1',
+          projectId: 'proj',
+          apiKey: 'mine',
+          databaseId: 'git_token',
+          collectionId: 'github_accounts',
+          fallback: const AppwriteConfig(
+            endpoint: 'https://sgp.cloud.appwrite.io/v1',
+            projectId: 'proj-2',
+            apiKey: 'custom-2',
+            databaseId: 'git_token',
+            collectionId: 'github_accounts',
+          ),
+        ),
+      );
+
+      final filled = builtInWithChain.fill(existing);
+
+      expect(
+        filled.appwrite.usableFallbacks.map((item) => item.projectId),
+        ['proj-2', 'proj-3', 'proj-4'],
+      );
+      expect(filled.appwrite.fallback?.apiKey, 'custom-2');
     });
 
     test('a missing email or password is filled on its own', () {

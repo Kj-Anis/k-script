@@ -123,6 +123,7 @@ setup() {
   final source = MultiProjectFleetSource({
     'proj1': MemoryFleetSource([row('a'), row('b')]),
     'proj2': MemoryFleetSource([row('a'), row('b'), row('c')]),
+    'proj3': MemoryFleetSource([row('x'), row('y')]),
   });
   final clock = FakeClock();
   final log = <String>[];
@@ -252,6 +253,27 @@ void main() {
           .firstWhere((item) => item.id == 'a')
           .status,
       FleetStatus.inactive,
+    );
+  });
+
+  test('a three-level fallback chain reaches the last readable project', () async {
+    final t = setup();
+    t.source.failFetch.addAll(['proj1', 'proj2']);
+    final config = withFallback(
+      'proj1',
+      'proj2',
+    ).copyWith(fallback: connection('proj2').copyWith(fallback: connection('proj3')));
+
+    final snapshot = await t.ledger.snapshot(config);
+    expect(snapshot.rows.map((item) => item.id), ['x', 'y']);
+    expect(t.source.calls, ['fetch:proj1', 'fetch:proj2', 'fetch:proj3']);
+
+    t.source.calls.clear();
+    final acquired = await t.ledger.acquire(config, limit: 2);
+    expect(acquired.claims.map((claim) => claim.key), ['x', 'y']);
+    expect(
+      acquired.claims.every((claim) => claim.connection?.projectId == 'proj3'),
+      isTrue,
     );
   });
 

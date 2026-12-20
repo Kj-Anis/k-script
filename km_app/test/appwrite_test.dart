@@ -129,6 +129,34 @@ void main() {
       expect(withFallback.copyWith(fallback: null).hasUsableFallback, isFalse);
     });
 
+    test('walks a nested fallback chain in try order', () {
+      final third = config.copyWith(projectId: 'proj-3', apiKey: 'k3');
+      final second = config.copyWith(
+        projectId: 'proj-2',
+        apiKey: 'k2',
+        fallback: third,
+      );
+      final chained = config.copyWith(fallback: second);
+
+      expect(
+        chained.fallbackChain.map((item) => item.projectId),
+        ['proj-2', 'proj-3'],
+      );
+      expect(
+        chained.usableFallbacks.map((item) => item.projectId),
+        ['proj-2', 'proj-3'],
+      );
+      expect(chained.usableFallbacks.every((item) => item.fallback == null), isTrue);
+      expect(chained.fallbackProjectLabel, ' → proj-2 → proj-3');
+      expect(chained.copyWith(fallback: second).sameAs(chained), isTrue);
+      expect(
+        AppwriteConfig.fromJson(chained.toJson())
+            .usableFallbacks
+            .map((item) => item.projectId),
+        ['proj-2', 'proj-3'],
+      );
+    });
+
     test('a partial fallback fails validation', () {
       final broken = config.copyWith(
         fallback: const AppwriteConfig(projectId: 'proj-backup'),
