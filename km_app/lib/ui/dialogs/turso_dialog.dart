@@ -55,7 +55,7 @@ class _TursoDialogState extends State<TursoDialog> {
     });
     await app.setTurso(config);
     if (fetch) {
-      await app.fetchAppwrite();
+      await app.fetchFleet();
     }
     if (!mounted) {
       return;
@@ -83,8 +83,8 @@ class _TursoDialogState extends State<TursoDialog> {
             children: [
               const Text(
                 'Direct libSQL/Turso connection. Reads, claims, releases and '
-                'the 70-minute auto-release go straight to Turso; no Appwrite '
-                'function or custom endpoint is needed.',
+                'the 70-minute auto-release go straight to Turso; no custom '
+                'endpoint is needed.',
               ),
               const SizedBox(height: 16),
               TextField(
@@ -119,8 +119,8 @@ class _TursoDialogState extends State<TursoDialog> {
               ),
               const SizedBox(height: 10),
               Text(
-                'The token is stored in settings.json, like the Appwrite key. '
-                'Every PC using this database needs the same URL and token.',
+                'The token is stored in settings.json. Every PC using this '
+                'database needs the same URL and token.',
                 style: Theme.of(context).textTheme.bodySmall?.copyWith(
                       color: scheme.onSurfaceVariant,
                       height: 1.4,

@@ -1,4 +1,4 @@
-/// Account list state: the shared token file and the Appwrite fleet table,
+/// Account list state: the shared token file and the Turso fleet table,
 /// plus the manual paste flow.
 library;
 
@@ -9,12 +9,11 @@ import '../core/errors.dart';
 import '../core/format.dart';
 import '../models/account.dart';
 import '../models/app_settings.dart';
-import '../models/appwrite_config.dart';
-import '../models/fleet_event.dart';
 import '../models/fleet_row.dart';
 import '../models/fleet_snapshot.dart';
 import '../models/fleet_status.dart';
 import '../models/token_check.dart';
+import '../models/turso_config.dart';
 import '../services/codespace_api.dart';
 import '../services/fleet_ledger.dart';
 import '../services/quota_store.dart';
@@ -37,7 +36,7 @@ class AccountsController extends ChangeNotifier {
   final LogsController logs;
 
   List<Account> _fileAccounts = const [];
-  List<Account> _appwriteAccounts = const [];
+  List<Account> _fleetAccounts = const [];
   FleetSnapshot _fleet = FleetSnapshot.empty;
   AccountSourceKind _source = AccountSourceKind.tokenFile;
   bool _loading = false;
@@ -47,7 +46,7 @@ class AccountsController extends ChangeNotifier {
 
   List<Account> get fileAccounts => List.unmodifiable(_fileAccounts);
 
-  List<Account> get appwriteAccounts => List.unmodifiable(_appwriteAccounts);
+  List<Account> get fleetAccounts => List.unmodifiable(_fleetAccounts);
 
   /// The last read of the shared table (also feeds the fleet counters).
   FleetSnapshot get fleet => _fleet;
@@ -67,8 +66,7 @@ class AccountsController extends ChangeNotifier {
   /// The list the run shows.
   List<Account> get active => switch (_source) {
     AccountSourceKind.tokenFile => _fileAccounts,
-    AccountSourceKind.appwrite => _appwriteAccounts,
-    AccountSourceKind.turso => _appwriteAccounts,
+    AccountSourceKind.turso => _fleetAccounts,
   };
 
   /// What the accounts table shows (filtered by the search box).
@@ -86,7 +84,7 @@ class AccountsController extends ChangeNotifier {
     ];
   }
 
-  /// The shared row behind an account, when the Appwrite source is selected.
+  /// The shared row behind an account, when the Turso source is selected.
   FleetRow? fleetRowOf(Account account) {
     for (final row in _fleet.rows) {
       if (row.login.toLowerCase() == account.key.toLowerCase() ||
@@ -100,7 +98,7 @@ class AccountsController extends ChangeNotifier {
   }
 
   /// Accounts that may run now: not blocked by the monthly quota, and — when
-  /// the Appwrite fleet is the source — free and in quota in the shared table.
+  /// the shared Turso fleet is the source — free and in quota in the table.
   List<Account> get eligible => [
     for (final account in active)
       if (quota.accountBlocked(account).isEmpty && _fleetAllows(account))
@@ -123,7 +121,7 @@ class AccountsController extends ChangeNotifier {
   int get blockedCount => active.length - eligible.length;
 
   /// Accounts parked because the monthly quota is used up: the shared table's
-  /// `quota = no` rows for the Appwrite source, the local journal blocks
+  /// `quota = no` rows for the Turso source, the local journal blocks
   /// otherwise. ([blockedCount] also counts rows another PC holds and
   /// suspended rows, so it is not the same number while a run is going.)
   int get outOfQuotaCount => _source == AccountSourceKind.tokenFile
@@ -148,21 +146,6 @@ class AccountsController extends ChangeNotifier {
       if (!_fleetAllows(account) || quota.accountBlocked(account).isNotEmpty)
         account,
   ];
-
-  /// Apply one Realtime row change to what is on screen.
-  ///
-  /// A claim, a release or a quota write made on another PC shows up here
-  /// without a Fetch; an event that changes nothing (the same values repeated)
-  /// keeps the current snapshot so the table does not rebuild for nothing.
-  void applyFleetEvent(FleetEvent event) {
-    final next = event.applyTo(_fleet);
-    if (identical(next, _fleet)) {
-      return;
-    }
-    _fleet = next;
-    _appwriteAccounts = [for (final row in next.rows) row.toAccount()];
-    notifyListeners();
-  }
 
   void setSource(AccountSourceKind value) {
     if (_source == value) {
@@ -197,14 +180,14 @@ class AccountsController extends ChangeNotifier {
     }
   }
 
-  Future<void> fetchAppwrite(AppwriteConfig config) async {
+  Future<void> fetchFleet(TursoConfig config) async {
     _fetching = true;
     _error = null;
     notifyListeners();
     try {
       final snapshot = await ledger.snapshot(config);
       _fleet = snapshot;
-      _appwriteAccounts = [for (final row in snapshot.rows) row.toAccount()];
+      _fleetAccounts = [for (final row in snapshot.rows) row.toAccount()];
       for (final warning in snapshot.warnings) {
         logs.warning('fleet: $warning');
       }
@@ -270,7 +253,7 @@ class AccountsController extends ChangeNotifier {
   /// CLI and the browser GUI see the same list. Busy, suspended and
   /// out-of-quota rows are left out: a stale copy would only make the other
   /// tools retry an account the fleet already knows is unusable.
-  Future<int> importAppwriteToFile() async {
+  Future<int> importFleetToFile() async {
     final usable = [for (final row in _fleet.ready) row.toAccount()];
     if (usable.isEmpty) {
       logs.warning('there is no free, in-quota account to import.');
@@ -294,14 +277,14 @@ class AccountsController extends ChangeNotifier {
       record.putIfAbsent('created_at', () => stamp);
       record.putIfAbsent(
         'note',
-        () => account.note.isEmpty ? 'appwrite' : account.note,
+        () => account.note.isEmpty ? 'turso' : account.note,
       );
       record['token'] = account.token;
       if (account.login.isNotEmpty) {
         record['login'] = account.login;
       }
       record.putIfAbsent('state', () => 'imported');
-      record['source'] = 'appwrite';
+      record['source'] = 'turso';
       record['updated_at'] = stamp;
       data[key] = record;
     }

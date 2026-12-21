@@ -15,7 +15,7 @@ class FleetSnapshot {
 
   final List<FleetRow> rows;
 
-  /// `total` as reported by Appwrite (may exceed [rows] if a page failed).
+  /// `total` as reported by the table query (may exceed [rows] if pages fail).
   final int total;
   final List<String> warnings;
   final String? error;

@@ -9,7 +9,6 @@ import 'package:flutter/material.dart';
 import '../../controllers/app_controller.dart';
 import '../../core/clock.dart';
 import '../../core/format.dart';
-import '../../models/app_settings.dart';
 import '../../models/codespace_state.dart';
 import '../../models/round_row.dart';
 import '../../models/run_mode.dart';
@@ -328,7 +327,7 @@ class _Hero extends StatelessWidget {
   }
 }
 
-/// The state of the shared Appwrite table: how many accounts are free, busy,
+/// The state of the shared Turso table: how many accounts are free, busy,
 /// out of quota or parked, and when the next quota reset happens.
 class _FleetPanel extends StatelessWidget {
   const _FleetPanel({required this.app});
@@ -352,21 +351,14 @@ class _FleetPanel extends StatelessWidget {
     final scheme = Theme.of(context).colorScheme;
     final accounts = app.accounts;
     final snapshot = accounts.fleet;
-    final isTurso = app.settings.source == AccountSourceKind.turso;
-    final config = app.settings.fleetConfig;
 
     return Panel(
       title: 'Shared fleet table',
-      subtitle: isTurso
-          ? 'Turso · ${app.settings.turso.databaseUrl}'
-              ' · this PC claims as "${app.machineName}"'
-              ' · ${snapshot.total} row(s)'
-          : '${config.databaseId}/${config.collectionId} · project '
-              '${config.projectId}${config.fallbackProjectLabel}'
-              ' · this PC claims as "${app.machineName}"'
-              ' · ${snapshot.total} row(s)',
+      subtitle: 'Turso · ${app.settings.turso.databaseUrl}'
+          ' · this PC claims as "${app.machineName}"'
+          ' · ${snapshot.total} row(s)',
       trailing: OutlinedButton.icon(
-        onPressed: accounts.fetching ? null : () => app.fetchAppwrite(),
+        onPressed: accounts.fetching ? null : () => app.fetchFleet(),
         icon: accounts.fetching
             ? const SizedBox(
                 width: 16,

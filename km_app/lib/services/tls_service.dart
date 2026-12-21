@@ -125,9 +125,9 @@ class TlsService {
     return _context!;
   }
 
-  /// The platform store plus the public Appwrite CA chain shipped in the app.
-  /// A trimmed Windows Server image can lack the Starfield root, which would
-  /// otherwise fail every Appwrite request with a TLS verification error.
+  /// The platform store plus the public CA chain shipped in the app.
+  /// A trimmed Windows Server image can lack these roots, which would
+  /// otherwise fail HTTPS requests with a TLS verification error.
   SecurityContext _systemStoreContext() {
     final context = SecurityContext(withTrustedRoots: true);
     try {

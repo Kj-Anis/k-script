@@ -5,7 +5,7 @@ library;
 import 'package:flutter_test/flutter_test.dart';
 import 'package:km_app/core/clock.dart';
 import 'package:km_app/models/account.dart';
-import 'package:km_app/models/appwrite_config.dart';
+import 'package:km_app/models/turso_config.dart';
 import 'package:km_app/models/fleet_outcome.dart';
 import 'package:km_app/models/fleet_row.dart';
 import 'package:km_app/models/fleet_status.dart';
@@ -24,7 +24,7 @@ class SlowFleetSource extends MemoryFleetSource {
 
   @override
   Future<FleetRow?> claimRow(
-    AppwriteConfig config,
+    TursoConfig config,
     String id,
     Map<String, dynamic> data,
     String machine,
@@ -42,12 +42,8 @@ class SlowFleetSource extends MemoryFleetSource {
   }
 }
 
-const config = AppwriteConfig(
-  endpoint: 'https://cloud.appwrite.io/v1',
-  projectId: 'proj',
-  apiKey: 'key',
-  databaseId: 'main',
-  collectionId: 'github_accounts',
+const config = TursoConfig(
+  databaseUrl: 'libsql://test', authToken: 'token',
 );
 
 FleetRow row(

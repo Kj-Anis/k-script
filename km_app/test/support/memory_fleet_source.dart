@@ -3,10 +3,10 @@
 /// a row sees the same stored values.
 library;
 
-import 'package:km_app/models/appwrite_config.dart';
 import 'package:km_app/models/fleet_row.dart';
 import 'package:km_app/models/fleet_snapshot.dart';
 import 'package:km_app/models/fleet_status.dart';
+import 'package:km_app/models/turso_config.dart';
 import 'package:km_app/services/fleet_source.dart';
 
 class MemoryFleetSource extends FleetSource {
@@ -32,7 +32,7 @@ class MemoryFleetSource extends FleetSource {
   }
 
   @override
-  Future<FleetSnapshot> fetch(AppwriteConfig config, {String? status}) async {
+  Future<FleetSnapshot> fetch(TursoConfig config, {String? status}) async {
     final matching = [
       for (final row in rows)
         if (status == null || row.status.wire == status) row,
@@ -41,7 +41,7 @@ class MemoryFleetSource extends FleetSource {
   }
 
   @override
-  Future<FleetRow?> getRow(AppwriteConfig config, String id) async {
+  Future<FleetRow?> getRow(TursoConfig config, String id) async {
     if (dropNextRead) {
       dropNextRead = false;
       return null;
@@ -51,7 +51,7 @@ class MemoryFleetSource extends FleetSource {
 
   @override
   Future<FleetRow> updateRow(
-    AppwriteConfig config,
+    TursoConfig config,
     String id,
     Map<String, dynamic> data,
   ) async {
@@ -90,7 +90,7 @@ class MemoryFleetSource extends FleetSource {
 
   @override
   Future<FleetRow> createRow(
-    AppwriteConfig config,
+    TursoConfig config,
     Map<String, dynamic> data, {
     String? rowId,
   }) async {
@@ -108,7 +108,7 @@ class MemoryFleetSource extends FleetSource {
 
   @override
   Future<FleetRow?> claimRow(
-    AppwriteConfig config,
+    TursoConfig config,
     String id,
     Map<String, dynamic> data,
     String machine,

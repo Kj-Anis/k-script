@@ -6,7 +6,6 @@
 library;
 
 import '../core/errors.dart';
-import '../models/appwrite_config.dart';
 import '../models/fleet_claim.dart';
 import '../models/fleet_row.dart';
 import '../models/fleet_snapshot.dart';
@@ -92,13 +91,6 @@ class TursoFleetSource extends FleetSource {
     );
   }
 
-  static TursoConfig _asTurso(AppwriteConfig config) {
-    if (config is! TursoConfig) {
-      throw const PipelineException('not a Turso fleet connection');
-    }
-    return config;
-  }
-
   static Object? _normValue(Object? value) {
     if (value is String && _iso.hasMatch(value)) {
       final parsed = DateTime.tryParse(value);
@@ -145,10 +137,9 @@ class TursoFleetSource extends FleetSource {
   }
 
   @override
-  Future<FleetSnapshot> fetch(AppwriteConfig config, {String? status}) async {
-    final turso = _asTurso(config);
-    final client = _client(turso);
-    await sweepExpired(turso);
+  Future<FleetSnapshot> fetch(TursoConfig config, {String? status}) async {
+    final client = _client(config);
+    await sweepExpired(config);
     final args = <Object?>[];
     var where = '';
     if (status != null && status.trim().isNotEmpty) {
@@ -171,8 +162,8 @@ class TursoFleetSource extends FleetSource {
   }
 
   @override
-  Future<FleetRow?> getRow(AppwriteConfig config, String id) async {
-    final client = _client(_asTurso(config));
+  Future<FleetRow?> getRow(TursoConfig config, String id) async {
+    final client = _client(config);
     final result = await client.execute(
       'SELECT $_selectColumns FROM github_accounts WHERE id = ?',
       args: [id],
@@ -185,11 +176,11 @@ class TursoFleetSource extends FleetSource {
 
   @override
   Future<FleetRow> updateRow(
-    AppwriteConfig config,
+    TursoConfig config,
     String id,
     Map<String, dynamic> data,
   ) async {
-    final client = _client(_asTurso(config));
+    final client = _client(config);
     final sets = <String>[];
     final args = <Object?>[];
     for (final entry in data.entries) {
@@ -229,11 +220,11 @@ class TursoFleetSource extends FleetSource {
 
   @override
   Future<FleetRow> createRow(
-    AppwriteConfig config,
+    TursoConfig config,
     Map<String, dynamic> data, {
     String? rowId,
   }) async {
-    final client = _client(_asTurso(config));
+    final client = _client(config);
     final id = rowId?.trim().isNotEmpty == true
         ? rowId!.trim()
         : (data['\$id'] ?? data['id'] ?? '').toString().trim();
@@ -281,12 +272,12 @@ class TursoFleetSource extends FleetSource {
   /// row receives a row back; everyone else gets an empty result.
   @override
   Future<FleetRow?> claimRow(
-    AppwriteConfig config,
+    TursoConfig config,
     String id,
     Map<String, dynamic> data,
     String machine,
   ) async {
-    final client = _client(_asTurso(config));
+    final client = _client(config);
     final stale = '-${staleAfter.inSeconds} seconds';
     final result = await client.execute(
       '''

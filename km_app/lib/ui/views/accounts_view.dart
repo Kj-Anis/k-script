@@ -1,4 +1,4 @@
-/// The account list: token file or Appwrite, with search, add and remove.
+/// The account list: token file or Turso, with search, add and remove.
 library;
 
 import 'package:flutter/material.dart';
@@ -11,7 +11,6 @@ import '../../models/app_settings.dart';
 import '../../models/fleet_row.dart';
 import '../../models/fleet_status.dart';
 import '../app_scope.dart';
-import '../dialogs/appwrite_dialog.dart';
 import '../dialogs/token_dialog.dart';
 import '../dialogs/turso_dialog.dart';
 import '../widgets/empty_state.dart';
@@ -51,33 +50,13 @@ class _AccountsViewState extends State<AccountsView> {
     ));
   }
 
-  Future<void> _openAppwrite(AppController app, {bool fetch = false}) async {
-    await showDialog<void>(
-      context: context,
-      builder: (context) => AppwriteDialog(
-        onSaved: fetch
-            ? () async {
-                await app.fetchAppwrite();
-                if (!mounted) {
-                  return;
-                }
-                final error = app.accounts.error;
-                if (error != null) {
-                  _snack(error, error: true);
-                }
-              }
-            : null,
-      ),
-    );
-  }
-
   Future<void> _openTurso(AppController app, {bool fetch = false}) async {
     await showDialog<void>(
       context: context,
       builder: (context) => TursoDialog(
         onSaved: fetch
             ? () async {
-                await app.fetchAppwrite();
+                await app.fetchFleet();
                 if (!mounted) {
                   return;
                 }
@@ -92,15 +71,11 @@ class _AccountsViewState extends State<AccountsView> {
   }
 
   Future<void> _fetch(AppController app) async {
-    if (!app.settings.fleetConfig.isConfigured) {
-      if (app.settings.source == AccountSourceKind.turso) {
-        await _openTurso(app, fetch: true);
-      } else {
-        await _openAppwrite(app, fetch: true);
-      }
+    if (!app.settings.turso.isConfigured) {
+      await _openTurso(app, fetch: true);
       return;
     }
-    await app.fetchAppwrite();
+    await app.fetchFleet();
     if (!mounted) {
       return;
     }
@@ -157,9 +132,9 @@ class _AccountsViewState extends State<AccountsView> {
               Panel(
                 title: 'Where the accounts come from',
                 subtitle: 'Pick the shared token file, or read the fleet table in '
-                    'Appwrite or Turso. With a fleet table, a run claims free '
-                    'accounts and gives them back when it is done, so several '
-                    'PCs can work from the same table.',
+                    'Turso. With Turso, a run claims free accounts and gives '
+                    'them back when it is done, so several PCs can work from '
+                    'the same table.',
                 trailing: StatusChip(
                   label: '${accounts.active.length} loaded',
                   tone: StatusTone.info,
@@ -174,11 +149,6 @@ class _AccountsViewState extends State<AccountsView> {
                           value: AccountSourceKind.tokenFile,
                           icon: Icon(Icons.description_outlined, size: 18),
                           label: Text('Token file'),
-                        ),
-                        ButtonSegment(
-                          value: AccountSourceKind.appwrite,
-                          icon: Icon(Icons.cloud_outlined, size: 18),
-                          label: Text('Appwrite'),
                         ),
                         ButtonSegment(
                           value: AccountSourceKind.turso,
@@ -208,9 +178,7 @@ class _AccountsViewState extends State<AccountsView> {
                           Icon(
                             accounts.source == AccountSourceKind.tokenFile
                                 ? Icons.description_outlined
-                                : accounts.source == AccountSourceKind.turso
-                                    ? Icons.storage_rounded
-                                    : Icons.cloud_outlined,
+                                : Icons.storage_rounded,
                             size: 16,
                             color: scheme.onSurfaceVariant,
                           ),
@@ -219,17 +187,9 @@ class _AccountsViewState extends State<AccountsView> {
                             child: Text(
                               accounts.source == AccountSourceKind.tokenFile
                                   ? app.tokenStore.file.path
-                                  : accounts.source == AccountSourceKind.turso
-                                      ? (app.settings.turso.isConfigured
-                                          ? app.settings.turso.databaseUrl
-                                          : 'The Turso connection is not configured yet.')
-                                      : (app.settings.appwrite.isConfigured
-                                          ? '${app.settings.appwrite.normalizedEndpoint} · '
-                                              'project ${app.settings.appwrite.projectId}'
-                                              '${app.settings.appwrite.fallbackProjectLabel} · '
-                                              'database ${app.settings.appwrite.databaseId} · '
-                                              'table ${app.settings.appwrite.collectionId}'
-                                          : 'The Appwrite connection is not configured yet.'),
+                                  : (app.settings.turso.isConfigured
+                                      ? app.settings.turso.databaseUrl
+                                      : 'The Turso connection is not configured yet.'),
                               style: Theme.of(context).textTheme.bodySmall?.copyWith(
                                     color: scheme.onSurfaceVariant,
                                     fontFamily: 'Consolas',
@@ -309,28 +269,18 @@ class _AccountsViewState extends State<AccountsView> {
                           label: const Text('Reload'),
                         ),
                         OutlinedButton.icon(
-                          onPressed: busy
-                              ? null
-                              : () => accounts.source == AccountSourceKind.turso
-                                  ? _openTurso(app)
-                                  : _openAppwrite(app),
+                          onPressed: busy ? null : () => _openTurso(app),
                           icon: const Icon(Icons.settings_outlined, size: 18),
-                          label: Text(
-                            accounts.source == AccountSourceKind.turso
-                                ? 'Turso settings'
-                                : 'Appwrite settings',
-                          ),
+                          label: const Text('Turso settings'),
                         ),
                         FilledButton.icon(
                           onPressed: busy ? null : () => _fetch(app),
                           icon: const Icon(Icons.cloud_download_outlined,
                               size: 18),
                           label: Text(
-                            accounts.source == AccountSourceKind.appwrite
-                                ? 'Fetch from Appwrite'
-                                : accounts.source == AccountSourceKind.turso
-                                    ? 'Fetch from Turso'
-                                    : 'Test Appwrite',
+                            accounts.source == AccountSourceKind.turso
+                                ? 'Fetch from Turso'
+                                : 'Test Turso',
                           ),
                         ),
                         OutlinedButton.icon(
@@ -338,7 +288,7 @@ class _AccountsViewState extends State<AccountsView> {
                               ? null
                               : () async {
                                   final count =
-                                      await accounts.importAppwriteToFile();
+                                      await accounts.importFleetToFile();
                                   _snack(count == 0
                                       ? 'The token file is already up to date.'
                                       : 'Saved ${plural(count, 'changed entry', 'changed entries')} to the token file.');
@@ -408,17 +358,13 @@ class _AccountsViewState extends State<AccountsView> {
                                 ? 'No accounts loaded'
                                 : 'Nothing matches the filter',
                             message: accounts.active.isEmpty
-                                ? (accounts.source == AccountSourceKind.appwrite
-                                    ? 'Configure the Appwrite connection and '
-                                        'press "Fetch from Appwrite", or switch '
+                                ? (accounts.source == AccountSourceKind.turso
+                                    ? 'Configure the Turso connection and '
+                                        'press "Fetch from Turso", or switch '
                                         'to the token file.'
-                                    : accounts.source == AccountSourceKind.turso
-                                        ? 'Configure the Turso connection and '
-                                            'press "Fetch from Turso", or switch '
-                                            'to the token file.'
-                                        : 'The token file is empty or cannot be '
-                                            'read. Add a token to create the first '
-                                            'entry.')
+                                    : 'The token file is empty or cannot be '
+                                        'read. Add a token to create the first '
+                                        'entry.')
                                 : 'Change the filter or clear it.',
                             action: accounts.active.isEmpty
                                 ? FilledButton.icon(

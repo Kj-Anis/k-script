@@ -1,23 +1,11 @@
 /// Connection settings for the direct Turso/libSQL fleet table.
-///
-/// A [TursoConfig] is a drop-in [AppwriteConfig] marker: the fleet ledger and
-/// claim objects keep their existing types, while [SwitchingFleetSource] picks
-/// the Turso implementation when it sees this subtype.
 library;
 
-import 'appwrite_config.dart';
-
-class TursoConfig extends AppwriteConfig {
+class TursoConfig {
   const TursoConfig({
     this.databaseUrl = '',
     this.authToken = '',
-  }) : super(
-          endpoint: 'libsql://km-fleet',
-          projectId: 'turso',
-          apiKey: authToken,
-          databaseId: 'github_accounts',
-          collectionId: 'github_accounts',
-        );
+  });
 
   /// e.g. `libsql://km-fleet-org.aws-ap-southeast-1.turso.io`
   final String databaseUrl;
@@ -25,29 +13,18 @@ class TursoConfig extends AppwriteConfig {
   /// Turso database token (read/write).
   final String authToken;
 
-  @override
   bool get isConfigured =>
       databaseUrl.trim().isNotEmpty && authToken.trim().isNotEmpty;
 
-  @override
   bool get isBlank => databaseUrl.trim().isEmpty && authToken.trim().isEmpty;
 
-  @override
-  String get normalizedEndpoint => databaseUrl.trim();
+  /// Kept for call sites that ask for a connection without a fallback chain.
+  TursoConfig detached() => this;
 
-  @override
-  List<AppwriteConfig> get usableFallbacks => const [];
-
-  @override
-  AppwriteConfig detached() => this;
-
-  @override
-  bool sameAs(AppwriteConfig other) =>
-      other is TursoConfig &&
+  bool sameAs(TursoConfig other) =>
       other.databaseUrl.trim() == databaseUrl.trim() &&
       other.authToken == authToken;
 
-  @override
   List<String> validate() {
     final errors = <String>[];
     final uri = Uri.tryParse(databaseUrl.trim());
@@ -64,7 +41,15 @@ class TursoConfig extends AppwriteConfig {
     return errors;
   }
 
-  @override
+  TursoConfig copyWith({
+    String? databaseUrl,
+    String? authToken,
+  }) =>
+      TursoConfig(
+        databaseUrl: databaseUrl ?? this.databaseUrl,
+        authToken: authToken ?? this.authToken,
+      );
+
   Map<String, dynamic> toJson() => {
         'databaseUrl': databaseUrl,
         'authToken': authToken,

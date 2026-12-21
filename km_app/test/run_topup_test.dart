@@ -8,7 +8,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:km_app/controllers/logs_controller.dart';
 import 'package:km_app/controllers/run_controller.dart';
 import 'package:km_app/core/clock.dart';
-import 'package:km_app/models/appwrite_config.dart';
+import 'package:km_app/models/turso_config.dart';
 import 'package:km_app/models/fleet_row.dart';
 import 'package:km_app/models/fleet_status.dart';
 import 'package:km_app/models/gap.dart';
@@ -20,13 +20,7 @@ import 'package:km_app/services/quota_store.dart';
 import 'support/fakes.dart';
 import 'support/memory_fleet_source.dart';
 
-const config = AppwriteConfig(
-  endpoint: 'https://cloud.appwrite.io/v1',
-  projectId: 'proj',
-  apiKey: 'key',
-  databaseId: 'git_token',
-  collectionId: 'github_accounts',
-);
+const config = TursoConfig(databaseUrl: 'libsql://test', authToken: 'token');
 
 FleetRow row(String login) => FleetRow(
   id: login,

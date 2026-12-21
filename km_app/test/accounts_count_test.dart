@@ -8,7 +8,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:km_app/controllers/accounts_controller.dart';
 import 'package:km_app/controllers/logs_controller.dart';
 import 'package:km_app/models/app_settings.dart';
-import 'package:km_app/models/appwrite_config.dart';
+import 'package:km_app/models/turso_config.dart';
 import 'package:km_app/models/fleet_row.dart';
 import 'package:km_app/models/fleet_status.dart';
 import 'package:km_app/services/fleet_ledger.dart';
@@ -18,13 +18,7 @@ import 'package:km_app/services/token_store.dart';
 import 'support/fakes.dart';
 import 'support/memory_fleet_source.dart';
 
-const config = AppwriteConfig(
-  endpoint: 'https://cloud.appwrite.io/v1',
-  projectId: 'proj',
-  apiKey: 'key',
-  databaseId: 'git_token',
-  collectionId: 'github_accounts',
-);
+const config = TursoConfig(databaseUrl: 'libsql://test', authToken: 'token');
 
 void main() {
   test('out of quota counts parked rows, not rows held by a run', () async {
@@ -74,9 +68,9 @@ void main() {
       ledger: ledger,
       quota: QuotaStore.inDirectory(dir.path, clock),
       logs: LogsController(clock: clock),
-    )..setSource(AccountSourceKind.appwrite);
+    )..setSource(AccountSourceKind.turso);
 
-    await accounts.fetchAppwrite(config);
+    await accounts.fetchFleet(config);
 
     expect(accounts.active, hasLength(4));
     expect(accounts.eligible.map((item) => item.login), ['ready1']);

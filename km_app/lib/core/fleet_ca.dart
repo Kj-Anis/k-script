@@ -1,12 +1,12 @@
 /// Public CA roots shipped with KM.
 ///
-/// Appwrite (`sgp.cloud.appwrite.io`), GitHub API/github.com, the Codespaces
-/// tunnel relay (`*.rel.tunnels.api.visualstudio.com`) and
-/// raw.githubusercontent.com use roots a trimmed Windows Server image can
-/// lack: Starfield G2, USERTrust ECC / Sectigo E46, Microsoft TLS RSA Root G2
-/// and ISRG Root X1. These public CA certificates are added next to the
-/// platform store, so normal verification stays on. The same PEM is written
-/// to bundled/certs/bundled-ca.pem for gh's SSL_CERT_FILE.
+/// GitHub API/github.com, the Codespaces tunnel relay
+/// (`*.rel.tunnels.api.visualstudio.com`), Turso and raw.githubusercontent.com
+/// use roots a trimmed Windows Server image can lack: Starfield G2, USERTrust
+/// ECC / Sectigo E46, Microsoft TLS RSA Root G2 and ISRG Root X1. These public
+/// CA certificates are added next to the platform store, so normal
+/// verification stays on. The same PEM is written to
+/// bundled/certs/bundled-ca.pem for gh's SSL_CERT_FILE.
 library;
 
 const String fleetCaPem = '''

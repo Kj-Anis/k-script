@@ -61,24 +61,6 @@ bool isQuotaError(Object error) {
   return false;
 }
 
-/// Appwrite plan/usage/rate limit signals. The fleet table can fail over to a
-/// second cloned project when the first project is out of quota or requests.
-bool isAppwriteLimitError(Object error) {
-  if (error is! ApiError) {
-    return false;
-  }
-  if (error.status == 402 || error.status == 429) {
-    return true;
-  }
-  if (error.status == 400 || error.status == 403 || error.status == 503) {
-    final message = error.message.toLowerCase();
-    return RegExp(
-      r'quota|limit|rate|too many|credit|plan|bandwidth|requests',
-    ).hasMatch(message);
-  }
-  return false;
-}
-
 /// The message to show when a TLS handshake failed on a trimmed store.
 String tlsHelp(String reason) {
   if (reason.contains('certificate has expired') ||

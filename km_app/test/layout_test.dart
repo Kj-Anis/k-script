@@ -13,17 +13,15 @@ import 'package:km_app/controllers/accounts_controller.dart';
 import 'package:km_app/controllers/app_controller.dart';
 import 'package:km_app/controllers/run_controller.dart';
 import 'package:km_app/models/app_settings.dart';
-import 'package:km_app/models/appwrite_config.dart';
 import 'package:km_app/models/fleet_row.dart';
 import 'package:km_app/models/fleet_snapshot.dart';
 import 'package:km_app/models/fleet_status.dart';
 import 'package:km_app/models/pipeline_config.dart';
 import 'package:km_app/models/run_mode.dart';
-import 'package:km_app/services/appwrite_source.dart';
+import 'package:km_app/models/turso_config.dart';
 import 'package:km_app/services/fleet_ledger.dart';
 import 'package:km_app/services/fleet_source.dart';
 import 'package:km_app/services/quota_store.dart';
-import 'package:km_app/services/tls_service.dart';
 import 'package:km_app/services/token_store.dart';
 import 'package:km_app/ui/app_scope.dart';
 import 'package:km_app/ui/app_shell.dart';
@@ -38,15 +36,15 @@ class StaticFleetSource extends FleetSource {
   final List<FleetRow> rows;
 
   @override
-  Future<FleetSnapshot> fetch(AppwriteConfig config, {String? status}) async =>
+  Future<FleetSnapshot> fetch(TursoConfig config, {String? status}) async =>
       FleetSnapshot(rows: rows, total: rows.length);
 
   @override
-  Future<FleetRow?> getRow(AppwriteConfig config, String id) async => null;
+  Future<FleetRow?> getRow(TursoConfig config, String id) async => null;
 
   @override
   Future<FleetRow> updateRow(
-    AppwriteConfig config,
+    TursoConfig config,
     String id,
     Map<String, dynamic> data,
   ) async =>
@@ -54,7 +52,7 @@ class StaticFleetSource extends FleetSource {
 
   @override
   Future<FleetRow> createRow(
-    AppwriteConfig config,
+    TursoConfig config,
     Map<String, dynamic> data, {
     String? rowId,
   }) async =>
@@ -99,12 +97,9 @@ List<FleetRow> fleetRows() {
   ];
 }
 
-const fleetConfig = AppwriteConfig(
-  endpoint: 'https://sgp.cloud.appwrite.io/v1',
-  projectId: 'proj',
-  apiKey: 'key',
-  databaseId: 'git_token',
-  collectionId: 'github_accounts',
+const fleetConfig = TursoConfig(
+  databaseUrl: 'libsql://test',
+  authToken: 'token',
 );
 
 /// A [FakeApi] whose clock sync never answers, so the run stays in the
@@ -134,7 +129,7 @@ Future<AppController> testController(
           'token': 'ghp_${'a' * 36}',
           'login': 'mapi${300 + index}',
           'note': index.isEven
-              ? 'fresh account imported from the Appwrite collection'
+              ? 'fresh account imported from the Turso table'
               : '',
         },
     }),
@@ -167,9 +162,9 @@ Future<AppController> testController(
     stateDir: dir.path,
     ghPath: 'gh',
     theme: theme,
-    source: fleet ? AccountSourceKind.appwrite : AccountSourceKind.tokenFile,
+    source: fleet ? AccountSourceKind.turso : AccountSourceKind.tokenFile,
     machineName: 'test-pc',
-    appwrite: fleetConfig,
+    turso: fleetConfig,
     config: const PipelineConfig(accountLimit: 5),
   );
   app.resolvedTokenFile = tokens.path;
@@ -178,9 +173,8 @@ Future<AppController> testController(
   final store = TokenStore(file: tokens, clock: app.clock);
   app.tokenStore = store;
   app.quota = QuotaStore.inDirectory(dir.path, app.clock);
-  final source = AppwriteSource(tls: TlsService());
   final ledger = FleetLedger(
-    source: fleet ? StaticFleetSource(fleetRows()) : source,
+    source: StaticFleetSource(fleet ? fleetRows() : const []),
     clock: app.clock,
     log: app.logs.add,
     machine: 'test-pc',
@@ -203,7 +197,7 @@ Future<AppController> testController(
   await app.quota.load();
   await app.accounts.loadFile();
   if (fleet) {
-    await app.accounts.fetchAppwrite(fleetConfig);
+    await app.accounts.fetchFleet(fleetConfig);
   }
   app.initialized = true;
   if (busy) {

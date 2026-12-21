@@ -1,17 +1,14 @@
-/// One row of the Appwrite `github_accounts` table: a GitHub account plus the
+/// One row of the shared `github_accounts` table: a GitHub account plus the
 /// state the fleet needs to share it between several KM instances.
 ///
-/// The row doubles as the GitToken app's account record, so the columns it owns
-/// (`login`, `token`, `userId`, the two verified timestamps) are left untouched;
-/// KM only writes the columns it added (`status`, `quota`, `resetAt`,
+/// KM only writes the fleet columns (`status`, `quota`, `resetAt`,
 /// `claimedBy`, `claimedAt`, `lastRunAt`, `lastResult`).
 library;
 
 import 'account.dart';
 import 'fleet_status.dart';
 
-/// Appwrite column names. Kept in one place so the REST client, the tests and
-/// the README cannot drift apart.
+/// Column names shared by the Turso table and the local mappers.
 abstract final class FleetColumns {
   static const login = 'login';
   static const token = 'token';
@@ -43,7 +40,7 @@ class FleetRow {
     this.lastResult = '',
   });
 
-  /// The Appwrite `$id` of the row.
+  /// The row id.
   final String id;
   final String login;
   final String token;
@@ -85,7 +82,7 @@ class FleetRow {
     token: token,
     login: login,
     note: lastResult,
-    source: AccountSource.appwrite,
+    source: AccountSource.turso,
   );
 
   /// A claim older than [staleAfter] is treated as abandoned: the PC that took
@@ -193,10 +190,8 @@ class FleetRow {
       value == null ? '' : value.toString().trim();
 }
 
-/// Appwrite wants ISO 8601 with a zone; UTC keeps the fleet on one clock.
-///
-/// The explicit `+00:00` offset is the format Appwrite itself returns, and it
-/// keeps a trailing `Z` from being rejected by older datetime validators.
+/// Store a datetime as ISO 8601 UTC with an explicit `+00:00` offset, matching
+/// the format older rows in the table used. UTC keeps the fleet on one clock.
 String isoStamp(DateTime value) {
   final utc = value.toUtc();
   final millis = DateTime.utc(utc.year, utc.month, utc.day, utc.hour,
@@ -205,7 +200,7 @@ String isoStamp(DateTime value) {
   return '${text.substring(0, text.length - 1)}+00:00';
 }
 
-/// Parse an Appwrite datetime (`2026-12-18T00:00:00.000+00:00`).
+/// Parse a stored datetime (`2026-12-18T00:00:00.000+00:00`).
 DateTime? parseStamp(Object? value) {
   if (value == null) {
     return null;

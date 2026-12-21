@@ -2,18 +2,17 @@
 library;
 
 import 'account.dart';
-import 'appwrite_config.dart';
 import 'fleet_row.dart';
+import 'turso_config.dart';
 
 class FleetClaim {
   const FleetClaim({required this.row, this.connection});
 
   final FleetRow row;
 
-  /// The concrete Appwrite project/table this row was claimed from. Null for
-  /// callers that only use one configured connection; in that case the ledger
-  /// falls back to the connection passed into the method.
-  final AppwriteConfig? connection;
+  /// The Turso connection this row was claimed from. Null for callers that only
+  /// use one configured connection.
+  final TursoConfig? connection;
 
   String get id => row.id;
 

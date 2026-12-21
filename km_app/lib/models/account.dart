@@ -5,7 +5,7 @@ import '../core/format.dart';
 
 enum AccountSource {
   file('token file'),
-  appwrite('appwrite'),
+  turso('turso'),
   manual('manual');
 
   const AccountSource(this.label);

@@ -14,7 +14,6 @@ import '../core/format.dart';
 import '../core/runtime.dart';
 import '../core/sleeper.dart';
 import '../models/account.dart';
-import '../models/appwrite_config.dart';
 import '../models/codespace.dart';
 import '../models/codespace_state.dart';
 import '../models/fleet_acquisition.dart';
@@ -27,6 +26,7 @@ import '../models/run_mode.dart';
 import '../models/run_progress.dart';
 import '../models/run_status.dart';
 import '../models/scheduled_check.dart';
+import '../models/turso_config.dart';
 import '../services/codespace_api.dart';
 import '../services/deploy_runner.dart';
 import '../services/fleet_ledger.dart';
@@ -51,12 +51,12 @@ class RunController extends ChangeNotifier {
   final LogsController logs;
   final InternetClock clock;
 
-  /// Set by the composition root when the account source is Appwrite. Null
-  /// keeps the plain token-file behaviour (no shared-state writes).
+  /// Set by the composition root when the account source is the Turso table.
+  /// Null keeps the plain token-file behaviour (no shared-state writes).
   FleetLedger? fleet;
 
   /// Read late so a settings change applies to the next run.
-  AppwriteConfig? Function()? fleetConfig;
+  TursoConfig? Function()? fleetConfig;
 
   /// Called after a loop top-up claimed more rows, so the accounts page can
   /// refresh its snapshot.
@@ -611,8 +611,8 @@ class RunController extends ChangeNotifier {
     RunRuntime runtime,
   ) async {
     final ledger = fleet;
-    final appwrite = fleetConfig?.call();
-    if (ledger == null || appwrite == null) {
+    final connection = fleetConfig?.call();
+    if (ledger == null || connection == null) {
       return;
     }
     runtime.throwIfCancelled();
@@ -634,7 +634,7 @@ class RunController extends ChangeNotifier {
     final FleetAcquisition acquired;
     try {
       acquired = await ledger.acquire(
-        appwrite,
+        connection,
         limit: limit,
         heldIds: held,
       );

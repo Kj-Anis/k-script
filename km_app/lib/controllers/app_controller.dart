@@ -13,25 +13,18 @@ import '../core/format.dart';
 import '../core/paths.dart';
 import '../models/account.dart';
 import '../models/app_settings.dart';
-import '../models/appwrite_config.dart';
 import '../models/fleet_acquisition.dart';
 import '../models/fleet_claim.dart';
-import '../models/fleet_event.dart';
 import '../models/fleet_outcome.dart';
 import '../models/pipeline_config.dart';
 import '../models/run_mode.dart';
 import '../models/token_check.dart';
 import '../models/turso_config.dart';
-import '../services/appwrite_session.dart';
-import '../services/appwrite_source.dart';
 import '../services/fleet_ledger.dart';
-import '../services/fleet_realtime.dart';
-import '../services/fleet_release_scheduler.dart';
 import '../services/gh_locator.dart';
 import '../services/github_api.dart';
 import '../services/quota_store.dart';
 import '../services/settings_store.dart';
-import '../services/switching_fleet_source.dart';
 import '../services/tls_service.dart';
 import '../services/token_store.dart';
 import '../services/turso_fleet_source.dart';
@@ -52,10 +45,7 @@ class AppController extends ChangeNotifier {
   late GitHubApi api;
   late TokenStore tokenStore;
   late QuotaStore quota;
-  late AppwriteSource appwrite;
   late TursoFleetSource tursoSource;
-  late SwitchingFleetSource fleetSource;
-  late FleetReleaseScheduler releaseScheduler;
   late FleetLedger fleet;
   late HttpWebProbe probe;
   late AccountsController accounts;
@@ -67,13 +57,11 @@ class AppController extends ChangeNotifier {
   String resolvedStateDir = '';
   String? resolvedGhPath;
 
-  /// True while the Realtime socket is up, so the accounts page can show it.
+  /// True while the Turso polling loop is active, so the accounts page can
+  /// show it.
   bool liveConnected = false;
 
-  FleetRealtime? _realtime;
-  StreamSubscription<FleetEvent>? _liveSubscription;
   Timer? _pollTimer;
-  bool _releaseLoginWarned = false;
 
   /// The name written into `claimedBy`: the host name unless the user typed
   /// one in Settings. Every PC that runs KM needs a different value.
@@ -107,12 +95,9 @@ class AppController extends ChangeNotifier {
       if (quota.loadError != null) {
         logs.warning(quota.loadError!);
       }
-      if (settings.usesFleetTable && settings.fleetConfig.isConfigured) {
-        logs.info(
-          'fleet: reading the ${settings.source.label} table as '
-          '$machineName ...',
-        );
-        await accounts.fetchAppwrite(settings.fleetConfig);
+      if (settings.usesFleetTable && settings.turso.isConfigured) {
+        logs.info('fleet: reading the Turso table as $machineName ...');
+        await accounts.fetchFleet(settings.turso);
         _startLive();
       }
     } on Object catch (error) {
@@ -123,73 +108,30 @@ class AppController extends ChangeNotifier {
     }
   }
 
-  /// Subscribe to Appwrite Realtime, so a claim or a release made on another PC
-  /// appears here without a fetch. Restarted whenever the connection settings,
-  /// the fleet login or the toggle change.
+  /// Poll the Turso table every 15 seconds so a claim or release made on
+  /// another PC appears here without pressing Fetch.
   void _startLive() {
     _stopLive();
-    if (!settings.liveUpdates) {
+    if (!settings.liveUpdates || settings.source != AccountSourceKind.turso) {
       return;
     }
-    if (settings.source == AccountSourceKind.turso) {
-      if (!settings.turso.isConfigured) {
-        return;
+    if (!settings.turso.isConfigured) {
+      return;
+    }
+    liveConnected = true;
+    _pollTimer = Timer.periodic(const Duration(seconds: 15), (_) {
+      if (initialized && !accounts.fetching) {
+        unawaited(fetchFleet());
       }
-      liveConnected = true;
-      _pollTimer = Timer.periodic(const Duration(seconds: 15), (_) {
-        if (initialized && !accounts.fetching) {
-          unawaited(fetchAppwrite());
-        }
-      });
-      logs.info('live: polling the Turso fleet table every 15s');
-      notifyListeners();
-      return;
-    }
-    if (settings.source != AccountSourceKind.appwrite) {
-      return;
-    }
-    if (!settings.liveReady) {
-      if (settings.appwrite.isConfigured) {
-        logs.warning(
-          'live: updates are on but the fleet login is empty (Settings, '
-          'Fleet identity).',
-        );
-      }
-      return;
-    }
-    final realtime = FleetRealtime(
-      config: settings.appwrite,
-      session: AppwriteSession(tls: tls),
-      email: settings.fleetEmail.trim(),
-      password: settings.fleetPassword,
-      log: logs.add,
-      onState: (connected) {
-        liveConnected = connected;
-        notifyListeners();
-      },
-    );
-    _realtime = realtime;
-    _liveSubscription = realtime.events.listen(accounts.applyFleetEvent);
-    realtime.start();
-    logs.info(
-      'live: listening to ${settings.appwrite.realtimeChannel} as '
-      '${settings.fleetEmail.trim()}',
-    );
+    });
+    logs.info('live: polling the Turso fleet table every 15s');
+    notifyListeners();
   }
 
   void _stopLive() {
     _pollTimer?.cancel();
     _pollTimer = null;
-    final subscription = _liveSubscription;
-    _liveSubscription = null;
-    unawaited(subscription?.cancel());
-    final realtime = _realtime;
-    _realtime = null;
     liveConnected = false;
-    if (realtime != null) {
-      unawaited(realtime.stop());
-      logs.info('live: stopped');
-    }
   }
 
   @override
@@ -215,18 +157,12 @@ class AppController extends ChangeNotifier {
     probe = HttpWebProbe(tls);
     tokenStore = TokenStore(file: File(resolvedTokenFile), clock: clock);
     quota = QuotaStore.inDirectory(resolvedStateDir, clock);
-    appwrite = AppwriteSource(tls: tls);
     tursoSource = TursoFleetSource(
       tls: tls,
       staleAfter: Duration(hours: settings.fleetStaleHours),
     );
-    fleetSource = SwitchingFleetSource(
-      appwrite: appwrite,
-      turso: tursoSource,
-    );
-    releaseScheduler = FleetReleaseScheduler(tls: tls);
     fleet = FleetLedger(
-      source: fleetSource,
+      source: tursoSource,
       clock: clock,
       log: logs.add,
       machine: machineName,
@@ -239,18 +175,17 @@ class AppController extends ChangeNotifier {
       quota: quota,
       logs: logs,
     )..setSource(settings.source);
-    run =
-        RunController(
-            api: api,
-            probe: probe,
-            quota: quota,
-            logs: logs,
-            clock: clock,
-          );
+    run = RunController(
+      api: api,
+      probe: probe,
+      quota: quota,
+      logs: logs,
+      clock: clock,
+    );
     run.fleet = fleet;
-    run.fleetConfig = () => settings.fleetConfig;
+    run.fleetConfig = () => settings.turso;
     run.onFleetChanged = () {
-      unawaited(fetchAppwrite());
+      unawaited(fetchFleet());
     };
     run.onAccountStarted = _scheduleAccountRelease;
     resolvedGhPath = GhLocator.locate(explicit: settings.ghPath);
@@ -264,18 +199,11 @@ class AppController extends ChangeNotifier {
         next.insecure != settings.insecure ||
         next.caBundle != settings.caBundle;
     final ghChanged = next.ghPath != settings.ghPath;
-    final appwriteChanged = !next.appwrite.sameAs(settings.appwrite);
     final tursoChanged = !next.turso.sameAs(settings.turso);
     final sourceChanged = next.source != settings.source;
     final machineChanged = next.machineName != settings.machineName;
     final staleChanged = next.fleetStaleHours != settings.fleetStaleHours;
-    final liveChanged =
-        next.liveUpdates != settings.liveUpdates ||
-        next.fleetEmail != settings.fleetEmail ||
-        next.fleetPassword != settings.fleetPassword;
-    if (liveChanged) {
-      _releaseLoginWarned = false;
-    }
+    final liveChanged = next.liveUpdates != settings.liveUpdates;
 
     settings = next;
     await settingsStore.save(next);
@@ -303,16 +231,12 @@ class AppController extends ChangeNotifier {
         '${next.fleetStaleHours} h may be taken over.',
       );
     }
-    if ((sourceChanged || appwriteChanged || tursoChanged) &&
+    if ((sourceChanged || tursoChanged) &&
         next.usesFleetTable &&
-        next.fleetConfig.isConfigured) {
-      unawaited(accounts.fetchAppwrite(next.fleetConfig));
+        next.turso.isConfigured) {
+      unawaited(accounts.fetchFleet(next.turso));
     }
-    if (liveChanged ||
-        appwriteChanged ||
-        tursoChanged ||
-        tlsChanged ||
-        sourceChanged) {
+    if (liveChanged || tursoChanged || tlsChanged || sourceChanged) {
       _startLive();
     }
     notifyListeners();
@@ -333,9 +257,6 @@ class AppController extends ChangeNotifier {
   Future<void> setSource(AccountSourceKind source) =>
       applySettings(settings.copyWith(source: source));
 
-  Future<void> setAppwrite(AppwriteConfig config) =>
-      applySettings(settings.copyWith(appwrite: config));
-
   Future<void> setTurso(TursoConfig config) =>
       applySettings(settings.copyWith(turso: config));
 
@@ -352,9 +273,9 @@ class AppController extends ChangeNotifier {
     notifyListeners();
   }
 
-  Future<void> fetchAppwrite() => accounts.fetchAppwrite(settings.fleetConfig);
+  Future<void> fetchFleet() => accounts.fetchFleet(settings.turso);
 
-  /// The Run button. With the Appwrite source this first claims free rows from
+  /// The Run button. With the Turso source this first claims free rows from
   /// the shared table, so two PCs never work on the same account.
   Future<String?> startRun(RunMode mode) async {
     if (run.isRunning) {
@@ -364,9 +285,9 @@ class AppController extends ChangeNotifier {
     var claims = <FleetClaim>[];
 
     if (settings.usesFleetTable) {
-      final connection = settings.fleetConfig;
+      final connection = settings.turso;
       if (!connection.isConfigured) {
-        return 'the ${settings.source.label} connection is not configured yet.';
+        return 'the Turso connection is not configured yet.';
       }
       // The dashboard's 0 means "all eligible accounts"; the ledger reads 0 as
       // no cap. Out-of-quota rows are skipped without using up the limit, so a
@@ -376,8 +297,7 @@ class AppController extends ChangeNotifier {
       try {
         acquired = await fleet.acquire(connection, limit: limit);
       } on Object catch (error) {
-        return 'could not claim accounts in the ${settings.source.label} table: '
-            '$error';
+        return 'could not claim accounts in the Turso table: $error';
       }
       for (final warning in acquired.warnings) {
         logs.warning('fleet: $warning');
@@ -400,7 +320,7 @@ class AppController extends ChangeNotifier {
         'fleet: claimed ${plural(claims.length, 'account')} as '
         '$machineName${extras.isEmpty ? '' : ' (${extras.join(', ')})'}.',
       );
-      unawaited(fetchAppwrite());
+      unawaited(fetchFleet());
     }
 
     if (selected.isEmpty) {
@@ -418,85 +338,48 @@ class AppController extends ChangeNotifier {
       // instead of leaving them active until they go stale.
       if (claims.isNotEmpty) {
         await fleet.releaseAll(
-          settings.fleetConfig,
+          settings.turso,
           claims,
           FleetOutcome.stopped,
           detail: error,
         );
-        unawaited(fetchAppwrite());
+        unawaited(fetchFleet());
       }
       return error;
     }
     return error;
   }
 
-  /// Queue the server-side 70-minute auto-release for one account whose
-  /// codespace has just been entered. The timer starts from [enteredAt] (the
-  /// codespace start), not from the earlier batch claim, and the claim stamp
-  /// lets the server skip a row that was released and re-claimed meanwhile.
+  /// Set the server-side 70-minute auto-release for one account whose
+  /// codespace has just been entered. Turso's own clock computes
+  /// `autoReleaseAt = now + 70 minutes`; the claim stamp makes a stale timer
+  /// harmless if the row was released and re-claimed meanwhile.
   Future<void> _scheduleAccountRelease(
     FleetClaim claim,
     DateTime enteredAt,
   ) async {
-    final target = claim.connection ?? settings.fleetConfig;
-    if (target is TursoConfig) {
-      if (!target.isConfigured) {
-        return;
-      }
-      try {
-        final ok = await tursoSource.scheduleAutoRelease(target, claim);
-        if (ok) {
-          logs.info(
-            'fleet: Turso auto-release timer for ${claim.key} set to '
-            'now + 70 min (server clock).',
-          );
-        } else {
-          logs.warning(
-            'fleet: could not set the Turso auto-release timer for '
-            '${claim.key} (claim changed meanwhile).',
-          );
-        }
-      } on Object catch (error) {
+    if (settings.source != AccountSourceKind.turso ||
+        !settings.turso.isConfigured) {
+      return;
+    }
+    final target = claim.connection ?? settings.turso;
+    try {
+      final ok = await tursoSource.scheduleAutoRelease(target, claim);
+      if (ok) {
+        logs.info(
+          'fleet: Turso auto-release timer for ${claim.key} set to '
+          'now + 70 min (server clock).',
+        );
+      } else {
         logs.warning(
           'fleet: could not set the Turso auto-release timer for '
-          '${claim.key}: $error',
+          '${claim.key} (claim changed meanwhile).',
         );
       }
-      return;
-    }
-    if (settings.source != AccountSourceKind.appwrite ||
-        !settings.appwrite.isConfigured) {
-      return;
-    }
-    final email = settings.fleetEmail.trim();
-    final password = settings.fleetPassword;
-    if (email.isEmpty || password.isEmpty) {
-      if (!_releaseLoginWarned) {
-        _releaseLoginWarned = true;
-        logs.warning(
-          'fleet: server auto-release is off (the fleet account login is '
-          'empty in Settings; the local cycle still releases rows).',
-        );
-      }
-      return;
-    }
-    try {
-      final response = await releaseScheduler.scheduleRelease(
-        target,
-        email: email,
-        password: password,
-        machine: machineName,
-        claims: [claim],
-        startedAt: {claim.id: enteredAt},
-      );
-      logs.info(
-        'fleet: server auto-release for ${claim.key} scheduled at '
-        '${response['scheduledAt']}',
-      );
     } on Object catch (error) {
       logs.warning(
-        'fleet: could not schedule the server auto-release for ${claim.key}: '
-        '$error',
+        'fleet: could not set the Turso auto-release timer for '
+        '${claim.key}: $error',
       );
     }
   }
@@ -505,20 +388,19 @@ class AppController extends ChangeNotifier {
     final check = await accounts.addToken(token, note: note);
     if (check.ok &&
         settings.usesFleetTable &&
-        settings.fleetConfig.isConfigured) {
+        settings.turso.isConfigured) {
       final account = Account(
         key: check.login.isEmpty ? token : check.login,
         token: token,
         login: check.login,
-        source: AccountSource.appwrite,
+        source: AccountSource.turso,
       );
       try {
-        await fleet.publish(settings.fleetConfig, account);
-        await fetchAppwrite();
+        await fleet.publish(settings.turso, account);
+        await fetchFleet();
       } on Object catch (error) {
         logs.error(
-          'could not add ${check.login} to the ${settings.source.label} '
-          'table: $error',
+          'could not add ${check.login} to the Turso table: $error',
         );
       }
     }

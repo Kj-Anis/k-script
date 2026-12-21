@@ -10,7 +10,6 @@ import '../../models/app_settings.dart';
 import '../../models/gap.dart';
 import '../../models/pipeline_config.dart';
 import '../app_scope.dart';
-import '../dialogs/appwrite_dialog.dart';
 import '../dialogs/turso_dialog.dart';
 import '../widgets/panel.dart';
 import '../widgets/status_chip.dart';
@@ -46,8 +45,6 @@ class _SettingsViewState extends State<SettingsView> {
     'caBundle',
     'machineName',
     'fleetStaleHours',
-    'fleetEmail',
-    'fleetPassword',
     'repo',
     'codespaceName',
     'machine',
@@ -94,8 +91,6 @@ class _SettingsViewState extends State<SettingsView> {
       'caBundle': _initial.caBundle ?? '',
       'machineName': _initial.machineName,
       'fleetStaleHours': '${_initial.fleetStaleHours}',
-      'fleetEmail': _initial.fleetEmail,
-      'fleetPassword': _initial.fleetPassword,
       'repo': config.repo,
       'codespaceName': config.codespaceName ?? '',
       'machine': config.machine ?? '',
@@ -209,8 +204,6 @@ class _SettingsViewState extends State<SettingsView> {
         machineName: _text('machineName'),
         fleetStaleHours: _int('fleetStaleHours', 4).clamp(1, 72),
         liveUpdates: _live,
-        fleetEmail: _text('fleetEmail'),
-        fleetPassword: _text('fleetPassword'),
         config: config,
       ),
     );
@@ -257,8 +250,6 @@ class _SettingsViewState extends State<SettingsView> {
     final config = app.settings.config;
     _fields['machineName']!.text = app.settings.machineName;
     _fields['fleetStaleHours']!.text = '${app.settings.fleetStaleHours}';
-    _fields['fleetEmail']!.text = app.settings.fleetEmail;
-    _fields['fleetPassword']!.text = app.settings.fleetPassword;
     _fields['repo']!.text = config.repo;
     _fields['codespaceName']!.text = config.codespaceName ?? '';
     _fields['machine']!.text = config.machine ?? '';
@@ -448,19 +439,6 @@ class _SettingsViewState extends State<SettingsView> {
                       onPressed: () async {
                         await showDialog<void>(
                           context: context,
-                          builder: (context) => const AppwriteDialog(),
-                        );
-                        if (mounted) {
-                          setState(() => _initial = app.settings);
-                        }
-                      },
-                      icon: const Icon(Icons.cloud_outlined, size: 18),
-                      label: const Text('Appwrite connection'),
-                    ),
-                    OutlinedButton.icon(
-                      onPressed: () async {
-                        await showDialog<void>(
-                          context: context,
                           builder: (context) => const TursoDialog(),
                         );
                         if (mounted) {
@@ -507,26 +485,11 @@ class _SettingsViewState extends State<SettingsView> {
                   onChanged: (value) => setState(() => _live = value),
                   title: const Text('Live updates'),
                   subtitle: const Text(
-                    'Appwrite: watch the shared table over a WebSocket using '
-                    'the read-only fleet account below. Turso: poll the table '
-                    'every 15 seconds (no Appwrite login is used).',
+                    'Poll the shared Turso table every 15 seconds, so a claim '
+                    'or a release made on another PC shows up here without '
+                    'Fetch.',
                   ),
                 ),
-                const SizedBox(height: 8),
-                _row([
-                  _field(
-                    'fleetEmail',
-                    'Fleet account e-mail',
-                    hint: 'km-fleet@example.com',
-                    helper: 'The Appwrite user that may read the table',
-                  ),
-                  _field(
-                    'fleetPassword',
-                    'Fleet account password',
-                    helper: 'Stored in settings.json, like the API key',
-                    obscure: true,
-                  ),
-                ]),
               ],
             ),
           ),

@@ -1,7 +1,6 @@
 /// Persisted user preferences (`%APPDATA%\km_app\settings.json`).
 library;
 
-import 'appwrite_config.dart';
 import 'pipeline_config.dart';
 import 'turso_config.dart';
 
@@ -18,7 +17,6 @@ enum AppThemeMode {
 /// Where the account list comes from.
 enum AccountSourceKind {
   tokenFile('Token file'),
-  appwrite('Appwrite'),
   turso('Turso');
 
   const AccountSourceKind(this.label);
@@ -38,10 +36,7 @@ class AppSettings {
     this.machineName = '',
     this.fleetStaleHours = 4,
     this.liveUpdates = false,
-    this.fleetEmail = '',
-    this.fleetPassword = '',
     this.config = const PipelineConfig(),
-    this.appwrite = const AppwriteConfig(),
     this.turso = const TursoConfig(),
   });
 
@@ -63,34 +58,18 @@ class AppSettings {
   /// A claim older than this many hours is treated as abandoned.
   final int fleetStaleHours;
 
-  /// Subscribe to Appwrite Realtime, so a claim or a release made on another PC
-  /// shows up here without pressing Fetch.
+  /// Poll the Turso table every 15 seconds so changes from other PCs show up
+  /// without a manual fetch.
   final bool liveUpdates;
 
-  /// The Appwrite user that may read the fleet table. Realtime needs a user
-  /// session — the API key cannot subscribe — so KM logs in as this read-only
-  /// user and listens with its cookie.
-  final String fleetEmail;
-  final String fleetPassword;
-
-  /// True when the realtime connection has everything it needs.
-  bool get liveReady =>
-      liveUpdates &&
-      appwrite.isConfigured &&
-      fleetEmail.trim().isNotEmpty &&
-      fleetPassword.isNotEmpty;
-
   final PipelineConfig config;
-  final AppwriteConfig appwrite;
   final TursoConfig turso;
 
-  /// True for sources backed by a shared fleet table (Appwrite or Turso).
-  bool get usesFleetTable =>
-      source == AccountSourceKind.appwrite || source == AccountSourceKind.turso;
+  /// True for the shared Turso fleet table source.
+  bool get usesFleetTable => source == AccountSourceKind.turso;
 
   /// The connection of the selected fleet table source.
-  AppwriteConfig get fleetConfig =>
-      source == AccountSourceKind.turso ? turso : appwrite;
+  TursoConfig get fleetConfig => turso;
 
   AppSettings copyWith({
     Object? tokenFile = _unset,
@@ -103,10 +82,7 @@ class AppSettings {
     String? machineName,
     int? fleetStaleHours,
     bool? liveUpdates,
-    String? fleetEmail,
-    String? fleetPassword,
     PipelineConfig? config,
-    AppwriteConfig? appwrite,
     TursoConfig? turso,
   }) {
     return AppSettings(
@@ -120,10 +96,7 @@ class AppSettings {
       machineName: machineName ?? this.machineName,
       fleetStaleHours: fleetStaleHours ?? this.fleetStaleHours,
       liveUpdates: liveUpdates ?? this.liveUpdates,
-      fleetEmail: fleetEmail ?? this.fleetEmail,
-      fleetPassword: fleetPassword ?? this.fleetPassword,
       config: config ?? this.config,
-      appwrite: appwrite ?? this.appwrite,
       turso: turso ?? this.turso,
     );
   }
@@ -139,14 +112,19 @@ class AppSettings {
         'machineName': machineName,
         'fleetStaleHours': fleetStaleHours,
         'liveUpdates': liveUpdates,
-        'fleetEmail': fleetEmail,
-        'fleetPassword': fleetPassword,
         'config': config.toJson(),
-        'appwrite': appwrite.toJson(),
         'turso': turso.toJson(),
       };
 
   factory AppSettings.fromJson(Map<String, dynamic> json) {
+    final rawSource = (json['source'] ?? '').toString();
+    final source = switch (rawSource) {
+      'tokenFile' => AccountSourceKind.tokenFile,
+      'turso' => AccountSourceKind.turso,
+      // Older builds saved "appwrite"; the fleet now lives in Turso.
+      'appwrite' => AccountSourceKind.turso,
+      _ => AccountSourceKind.tokenFile,
+    };
     return AppSettings(
       tokenFile: _nonEmpty(json['tokenFile']),
       stateDir: _nonEmpty(json['stateDir']),
@@ -157,24 +135,16 @@ class AppSettings {
         (mode) => mode.name == json['theme'],
         orElse: () => AppThemeMode.dark,
       ),
-      source: AccountSourceKind.values.firstWhere(
-        (kind) => kind.name == json['source'],
-        orElse: () => AccountSourceKind.tokenFile,
-      ),
+      source: source,
       machineName: (json['machineName'] ?? '').toString(),
       fleetStaleHours: json['fleetStaleHours'] is num
           ? (json['fleetStaleHours'] as num).toInt().clamp(1, 72)
           : 4,
       liveUpdates: json['liveUpdates'] == true,
-      fleetEmail: (json['fleetEmail'] ?? '').toString(),
-      fleetPassword: (json['fleetPassword'] ?? '').toString(),
       config: json['config'] is Map
-          ? PipelineConfig.fromJson(Map<String, dynamic>.from(json['config'] as Map))
+          ? PipelineConfig.fromJson(
+              Map<String, dynamic>.from(json['config'] as Map))
           : const PipelineConfig(),
-      appwrite: json['appwrite'] is Map
-          ? AppwriteConfig.fromJson(
-              Map<String, dynamic>.from(json['appwrite'] as Map))
-          : const AppwriteConfig(),
       turso: json['turso'] is Map
           ? TursoConfig.fromJson(
               Map<String, dynamic>.from(json['turso'] as Map))

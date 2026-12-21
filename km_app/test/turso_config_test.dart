@@ -4,7 +4,6 @@ library;
 import 'package:flutter_test/flutter_test.dart';
 import 'package:km_app/core/fleet_defaults.dart';
 import 'package:km_app/models/app_settings.dart';
-import 'package:km_app/models/appwrite_config.dart';
 import 'package:km_app/models/turso_config.dart';
 
 const url = 'libsql://km-fleet-thegame.aws-ap-southeast-1.turso.io';
@@ -19,16 +18,14 @@ void main() {
     const config = TursoConfig(databaseUrl: url, authToken: 'tok');
     expect(config.isConfigured, isTrue);
     expect(config.validate(), isEmpty);
-    expect(config.usableFallbacks, isEmpty);
     expect(config.detached().sameAs(config), isTrue);
     expect(
       const TursoConfig(databaseUrl: url, authToken: 'other').sameAs(config),
       isFalse,
     );
     expect(
-      const AppwriteConfig().sameAs(config),
-      isFalse,
-      reason: 'Turso and Appwrite connections are distinct',
+      config.detached().sameAs(config),
+      isTrue,
     );
     expect(
       const TursoConfig(databaseUrl: 'ftp://x', authToken: 't').validate(),
