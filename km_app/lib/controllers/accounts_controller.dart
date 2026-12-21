@@ -68,6 +68,7 @@ class AccountsController extends ChangeNotifier {
   List<Account> get active => switch (_source) {
     AccountSourceKind.tokenFile => _fileAccounts,
     AccountSourceKind.appwrite => _appwriteAccounts,
+    AccountSourceKind.turso => _appwriteAccounts,
   };
 
   /// What the accounts table shows (filtered by the search box).
@@ -107,7 +108,7 @@ class AccountsController extends ChangeNotifier {
   ];
 
   bool _fleetAllows(Account account) {
-    if (_source != AccountSourceKind.appwrite) {
+    if (_source == AccountSourceKind.tokenFile) {
       return true;
     }
     final row = fleetRowOf(account);
@@ -125,9 +126,9 @@ class AccountsController extends ChangeNotifier {
   /// `quota = no` rows for the Appwrite source, the local journal blocks
   /// otherwise. ([blockedCount] also counts rows another PC holds and
   /// suspended rows, so it is not the same number while a run is going.)
-  int get outOfQuotaCount => _source == AccountSourceKind.appwrite
-      ? _fleet.outOfQuota.length
-      : blockedCount;
+  int get outOfQuotaCount => _source == AccountSourceKind.tokenFile
+      ? blockedCount
+      : _fleet.outOfQuota.length;
 
   /// The earliest reset date among the parked fleet rows, formatted for the
   /// tiles; null when nothing is waiting.

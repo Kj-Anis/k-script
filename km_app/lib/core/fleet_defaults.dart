@@ -13,6 +13,7 @@ library;
 
 import '../models/app_settings.dart';
 import '../models/appwrite_config.dart';
+import '../models/turso_config.dart';
 
 class FleetDefaults {
   const FleetDefaults({
@@ -48,6 +49,8 @@ class FleetDefaults {
     this.fallback5ApiKey = '',
     this.fallback5DatabaseId = '',
     this.fallback5CollectionId = '',
+    this.tursoDatabaseUrl = '',
+    this.tursoAuthToken = '',
   });
 
   /// Projects that older builds embedded. Settings that still point at one of
@@ -130,6 +133,8 @@ class FleetDefaults {
     fallback5CollectionId: String.fromEnvironment(
       'KM_APPWRITE_FALLBACK5_TABLE',
     ),
+    tursoDatabaseUrl: String.fromEnvironment('KM_TURSO_URL'),
+    tursoAuthToken: String.fromEnvironment('KM_TURSO_TOKEN'),
   );
 
   final String endpoint;
@@ -164,6 +169,8 @@ class FleetDefaults {
   final String fallback5ApiKey;
   final String fallback5DatabaseId;
   final String fallback5CollectionId;
+  final String tursoDatabaseUrl;
+  final String tursoAuthToken;
 
   /// True when the build carries everything needed to read and write the
   /// table (all five connection fields).
@@ -187,6 +194,15 @@ class FleetDefaults {
   /// True when the build can open the Realtime session.
   bool get hasLogin =>
       fleetEmail.trim().isNotEmpty && fleetPassword.isNotEmpty;
+
+  /// True when the build embeds the direct Turso connection.
+  bool get hasTurso =>
+      tursoDatabaseUrl.trim().isNotEmpty && tursoAuthToken.trim().isNotEmpty;
+
+  TursoConfig get turso => TursoConfig(
+        databaseUrl: tursoDatabaseUrl.trim(),
+        authToken: tursoAuthToken.trim(),
+      );
 
   String get _primaryEndpoint => endpoint.trim().isEmpty
       ? 'https://cloud.appwrite.io/v1'
@@ -299,9 +315,14 @@ class FleetDefaults {
   /// What a PC with no `settings.json` starts from: the embedded table, and
   /// Realtime on when the build also carries the fleet login.
   AppSettings fresh() => AppSettings(
-    source: hasTable ? AccountSourceKind.appwrite : AccountSourceKind.tokenFile,
-    liveUpdates: hasTable && hasLogin,
+    source: hasTurso
+        ? AccountSourceKind.turso
+        : hasTable
+            ? AccountSourceKind.appwrite
+            : AccountSourceKind.tokenFile,
+    liveUpdates: hasTurso || (hasTable && hasLogin),
     appwrite: hasTable ? appwrite : const AppwriteConfig(),
+    turso: hasTurso ? turso : const TursoConfig(),
     fleetEmail: hasLogin ? fleetEmail.trim() : '',
     fleetPassword: hasLogin ? fleetPassword : '',
   );
@@ -314,6 +335,9 @@ class FleetDefaults {
   /// embedded connection replaces the placeholder default.
   AppSettings fill(AppSettings settings) {
     var next = settings;
+    if (hasTurso && !settings.turso.isConfigured) {
+      next = next.copyWith(turso: turso);
+    }
     final retired =
         hasTable &&
         retiredProjectIds.contains(settings.appwrite.projectId.trim());

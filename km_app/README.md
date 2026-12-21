@@ -37,6 +37,24 @@ live updates on; its computer name is used as `claimedBy` automatically.
 A saved `settings.json` still wins field by field, so any PC can be pointed at
 another project or key from the Settings page.
 
+### Direct Turso fleet table (no Appwrite functions)
+
+The same `secrets.json` can carry the direct Turso connection:
+
+```json
+"KM_TURSO_URL": "libsql://km-fleet-<org>.<region>.turso.io",
+"KM_TURSO_TOKEN": "<database token>"
+```
+
+When those are present a fresh install defaults to the **Turso** source
+(selectable in Settings -> Account source or Accounts -> Turso). Reads, claims,
+releases and the 70-minute auto-release then go straight to Turso over its
+`/v2/pipeline` HTTP API (`lib/services/turso_client.dart`,
+`lib/services/turso_fleet_source.dart`); Wispbyte, Cloudflare Workers and
+Appwrite Functions are not needed. Existing `settings.json` files keep their
+saved Appwrite source until the Turso source is selected, which makes the
+cutover per PC safe. See `tool/turso_fleet_probe.dart` for the live probe.
+
 The API key and fleet password are readable inside any copy of the exe, and
 the API key can read and write every token row, so the `Release` folder is
 for the operator's PCs only and must not be shared publicly. Without the

@@ -3,6 +3,7 @@ library;
 
 import 'appwrite_config.dart';
 import 'pipeline_config.dart';
+import 'turso_config.dart';
 
 enum AppThemeMode {
   system('System'),
@@ -17,7 +18,8 @@ enum AppThemeMode {
 /// Where the account list comes from.
 enum AccountSourceKind {
   tokenFile('Token file'),
-  appwrite('Appwrite');
+  appwrite('Appwrite'),
+  turso('Turso');
 
   const AccountSourceKind(this.label);
 
@@ -40,6 +42,7 @@ class AppSettings {
     this.fleetPassword = '',
     this.config = const PipelineConfig(),
     this.appwrite = const AppwriteConfig(),
+    this.turso = const TursoConfig(),
   });
 
   /// Null means "discover it next to the repository".
@@ -79,6 +82,15 @@ class AppSettings {
 
   final PipelineConfig config;
   final AppwriteConfig appwrite;
+  final TursoConfig turso;
+
+  /// True for sources backed by a shared fleet table (Appwrite or Turso).
+  bool get usesFleetTable =>
+      source == AccountSourceKind.appwrite || source == AccountSourceKind.turso;
+
+  /// The connection of the selected fleet table source.
+  AppwriteConfig get fleetConfig =>
+      source == AccountSourceKind.turso ? turso : appwrite;
 
   AppSettings copyWith({
     Object? tokenFile = _unset,
@@ -95,6 +107,7 @@ class AppSettings {
     String? fleetPassword,
     PipelineConfig? config,
     AppwriteConfig? appwrite,
+    TursoConfig? turso,
   }) {
     return AppSettings(
       tokenFile: tokenFile == _unset ? this.tokenFile : tokenFile as String?,
@@ -111,6 +124,7 @@ class AppSettings {
       fleetPassword: fleetPassword ?? this.fleetPassword,
       config: config ?? this.config,
       appwrite: appwrite ?? this.appwrite,
+      turso: turso ?? this.turso,
     );
   }
 
@@ -129,6 +143,7 @@ class AppSettings {
         'fleetPassword': fleetPassword,
         'config': config.toJson(),
         'appwrite': appwrite.toJson(),
+        'turso': turso.toJson(),
       };
 
   factory AppSettings.fromJson(Map<String, dynamic> json) {
@@ -160,6 +175,10 @@ class AppSettings {
           ? AppwriteConfig.fromJson(
               Map<String, dynamic>.from(json['appwrite'] as Map))
           : const AppwriteConfig(),
+      turso: json['turso'] is Map
+          ? TursoConfig.fromJson(
+              Map<String, dynamic>.from(json['turso'] as Map))
+          : const TursoConfig(),
     );
   }
 }

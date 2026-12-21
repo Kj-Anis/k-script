@@ -221,7 +221,7 @@ class _AppShellState extends State<AppShell> {
       };
 
   String _subtitleFor(AppController app) => switch (_index) {
-        0 => '${app.settings.source == AccountSourceKind.appwrite ? 'Appwrite fleet' : 'Token file'}'
+        0 => '${app.settings.usesFleetTable ? '${app.settings.source.label} fleet' : 'Token file'}'
             ' · claiming as ${app.machineName}',
         1 => '${app.accounts.active.length} loaded · '
             '${app.accounts.fleet.ready.length} ready to claim',

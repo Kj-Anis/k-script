@@ -49,8 +49,7 @@ class DashboardView extends StatelessWidget {
         final accounts = app.accounts;
         final config = app.settings.config;
         final eligible = accounts.eligible;
-        final resetLabel =
-            app.settings.source == AccountSourceKind.appwrite
+        final resetLabel = app.settings.usesFleetTable
             ? accounts.fleetResetLabel
             : app.quota.nextReset;
 
@@ -67,7 +66,7 @@ class DashboardView extends StatelessWidget {
                 onStop: onStop,
                 eligibleCount: eligible.length,
               ),
-              if (app.settings.source == AccountSourceKind.appwrite) ...[
+              if (app.settings.usesFleetTable) ...[
                 const SizedBox(height: 18),
                 _FleetPanel(app: app),
               ],
@@ -353,13 +352,19 @@ class _FleetPanel extends StatelessWidget {
     final scheme = Theme.of(context).colorScheme;
     final accounts = app.accounts;
     final snapshot = accounts.fleet;
-    final config = app.settings.appwrite;
+    final isTurso = app.settings.source == AccountSourceKind.turso;
+    final config = app.settings.fleetConfig;
 
     return Panel(
       title: 'Shared fleet table',
-      subtitle: '${config.databaseId}/${config.collectionId} · project '
-          '${config.projectId}${config.fallbackProjectLabel}'
-          ' · this PC claims as "${app.machineName}" · ${snapshot.total} row(s)',
+      subtitle: isTurso
+          ? 'Turso · ${app.settings.turso.databaseUrl}'
+              ' · this PC claims as "${app.machineName}"'
+              ' · ${snapshot.total} row(s)'
+          : '${config.databaseId}/${config.collectionId} · project '
+              '${config.projectId}${config.fallbackProjectLabel}'
+              ' · this PC claims as "${app.machineName}"'
+              ' · ${snapshot.total} row(s)',
       trailing: OutlinedButton.icon(
         onPressed: accounts.fetching ? null : () => app.fetchAppwrite(),
         icon: accounts.fetching

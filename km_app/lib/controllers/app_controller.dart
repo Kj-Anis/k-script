@@ -21,6 +21,7 @@ import '../models/fleet_outcome.dart';
 import '../models/pipeline_config.dart';
 import '../models/run_mode.dart';
 import '../models/token_check.dart';
+import '../models/turso_config.dart';
 import '../services/appwrite_session.dart';
 import '../services/appwrite_source.dart';
 import '../services/fleet_ledger.dart';
@@ -30,8 +31,10 @@ import '../services/gh_locator.dart';
 import '../services/github_api.dart';
 import '../services/quota_store.dart';
 import '../services/settings_store.dart';
+import '../services/switching_fleet_source.dart';
 import '../services/tls_service.dart';
 import '../services/token_store.dart';
+import '../services/turso_fleet_source.dart';
 import '../services/web_probe.dart';
 import 'accounts_controller.dart';
 import 'logs_controller.dart';
@@ -50,6 +53,8 @@ class AppController extends ChangeNotifier {
   late TokenStore tokenStore;
   late QuotaStore quota;
   late AppwriteSource appwrite;
+  late TursoFleetSource tursoSource;
+  late SwitchingFleetSource fleetSource;
   late FleetReleaseScheduler releaseScheduler;
   late FleetLedger fleet;
   late HttpWebProbe probe;
@@ -67,6 +72,7 @@ class AppController extends ChangeNotifier {
 
   FleetRealtime? _realtime;
   StreamSubscription<FleetEvent>? _liveSubscription;
+  Timer? _pollTimer;
   bool _releaseLoginWarned = false;
 
   /// The name written into `claimedBy`: the host name unless the user typed
@@ -101,10 +107,12 @@ class AppController extends ChangeNotifier {
       if (quota.loadError != null) {
         logs.warning(quota.loadError!);
       }
-      if (settings.source == AccountSourceKind.appwrite &&
-          settings.appwrite.isConfigured) {
-        logs.info('fleet: reading the Appwrite table as $machineName ...');
-        await accounts.fetchAppwrite(settings.appwrite);
+      if (settings.usesFleetTable && settings.fleetConfig.isConfigured) {
+        logs.info(
+          'fleet: reading the ${settings.source.label} table as '
+          '$machineName ...',
+        );
+        await accounts.fetchAppwrite(settings.fleetConfig);
         _startLive();
       }
     } on Object catch (error) {
@@ -120,8 +128,24 @@ class AppController extends ChangeNotifier {
   /// the fleet login or the toggle change.
   void _startLive() {
     _stopLive();
-    if (!settings.liveUpdates ||
-        settings.source != AccountSourceKind.appwrite) {
+    if (!settings.liveUpdates) {
+      return;
+    }
+    if (settings.source == AccountSourceKind.turso) {
+      if (!settings.turso.isConfigured) {
+        return;
+      }
+      liveConnected = true;
+      _pollTimer = Timer.periodic(const Duration(seconds: 15), (_) {
+        if (initialized && !accounts.fetching) {
+          unawaited(fetchAppwrite());
+        }
+      });
+      logs.info('live: polling the Turso fleet table every 15s');
+      notifyListeners();
+      return;
+    }
+    if (settings.source != AccountSourceKind.appwrite) {
       return;
     }
     if (!settings.liveReady) {
@@ -154,6 +178,8 @@ class AppController extends ChangeNotifier {
   }
 
   void _stopLive() {
+    _pollTimer?.cancel();
+    _pollTimer = null;
     final subscription = _liveSubscription;
     _liveSubscription = null;
     unawaited(subscription?.cancel());
@@ -190,9 +216,17 @@ class AppController extends ChangeNotifier {
     tokenStore = TokenStore(file: File(resolvedTokenFile), clock: clock);
     quota = QuotaStore.inDirectory(resolvedStateDir, clock);
     appwrite = AppwriteSource(tls: tls);
+    tursoSource = TursoFleetSource(
+      tls: tls,
+      staleAfter: Duration(hours: settings.fleetStaleHours),
+    );
+    fleetSource = SwitchingFleetSource(
+      appwrite: appwrite,
+      turso: tursoSource,
+    );
     releaseScheduler = FleetReleaseScheduler(tls: tls);
     fleet = FleetLedger(
-      source: appwrite,
+      source: fleetSource,
       clock: clock,
       log: logs.add,
       machine: machineName,
@@ -214,7 +248,7 @@ class AppController extends ChangeNotifier {
             clock: clock,
           );
     run.fleet = fleet;
-    run.fleetConfig = () => settings.appwrite;
+    run.fleetConfig = () => settings.fleetConfig;
     run.onFleetChanged = () {
       unawaited(fetchAppwrite());
     };
@@ -231,6 +265,7 @@ class AppController extends ChangeNotifier {
         next.caBundle != settings.caBundle;
     final ghChanged = next.ghPath != settings.ghPath;
     final appwriteChanged = !next.appwrite.sameAs(settings.appwrite);
+    final tursoChanged = !next.turso.sameAs(settings.turso);
     final sourceChanged = next.source != settings.source;
     final machineChanged = next.machineName != settings.machineName;
     final staleChanged = next.fleetStaleHours != settings.fleetStaleHours;
@@ -262,17 +297,22 @@ class AppController extends ChangeNotifier {
       fleet
         ..machine = machineName
         ..staleAfter = Duration(hours: next.fleetStaleHours);
+      tursoSource.staleAfter = Duration(hours: next.fleetStaleHours);
       logs.info(
         'fleet: this PC claims as "$machineName"; a claim older than '
         '${next.fleetStaleHours} h may be taken over.',
       );
     }
-    if ((sourceChanged || appwriteChanged) &&
-        next.source == AccountSourceKind.appwrite &&
-        next.appwrite.isConfigured) {
-      unawaited(accounts.fetchAppwrite(next.appwrite));
+    if ((sourceChanged || appwriteChanged || tursoChanged) &&
+        next.usesFleetTable &&
+        next.fleetConfig.isConfigured) {
+      unawaited(accounts.fetchAppwrite(next.fleetConfig));
     }
-    if (liveChanged || appwriteChanged || tlsChanged || sourceChanged) {
+    if (liveChanged ||
+        appwriteChanged ||
+        tursoChanged ||
+        tlsChanged ||
+        sourceChanged) {
       _startLive();
     }
     notifyListeners();
@@ -296,6 +336,9 @@ class AppController extends ChangeNotifier {
   Future<void> setAppwrite(AppwriteConfig config) =>
       applySettings(settings.copyWith(appwrite: config));
 
+  Future<void> setTurso(TursoConfig config) =>
+      applySettings(settings.copyWith(turso: config));
+
   Future<void> setMachineName(String name) =>
       applySettings(settings.copyWith(machineName: name.trim()));
 
@@ -309,7 +352,7 @@ class AppController extends ChangeNotifier {
     notifyListeners();
   }
 
-  Future<void> fetchAppwrite() => accounts.fetchAppwrite(settings.appwrite);
+  Future<void> fetchAppwrite() => accounts.fetchAppwrite(settings.fleetConfig);
 
   /// The Run button. With the Appwrite source this first claims free rows from
   /// the shared table, so two PCs never work on the same account.
@@ -320,9 +363,10 @@ class AppController extends ChangeNotifier {
     var selected = accounts.eligible;
     var claims = <FleetClaim>[];
 
-    if (settings.source == AccountSourceKind.appwrite) {
-      if (!settings.appwrite.isConfigured) {
-        return 'the Appwrite connection is not configured yet.';
+    if (settings.usesFleetTable) {
+      final connection = settings.fleetConfig;
+      if (!connection.isConfigured) {
+        return 'the ${settings.source.label} connection is not configured yet.';
       }
       // The dashboard's 0 means "all eligible accounts"; the ledger reads 0 as
       // no cap. Out-of-quota rows are skipped without using up the limit, so a
@@ -330,9 +374,10 @@ class AppController extends ChangeNotifier {
       final limit = settings.config.accountLimit;
       FleetAcquisition acquired;
       try {
-        acquired = await fleet.acquire(settings.appwrite, limit: limit);
+        acquired = await fleet.acquire(connection, limit: limit);
       } on Object catch (error) {
-        return 'could not claim accounts in the Appwrite table: $error';
+        return 'could not claim accounts in the ${settings.source.label} table: '
+            '$error';
       }
       for (final warning in acquired.warnings) {
         logs.warning('fleet: $warning');
@@ -373,7 +418,7 @@ class AppController extends ChangeNotifier {
       // instead of leaving them active until they go stale.
       if (claims.isNotEmpty) {
         await fleet.releaseAll(
-          settings.appwrite,
+          settings.fleetConfig,
           claims,
           FleetOutcome.stopped,
           detail: error,
@@ -393,6 +438,32 @@ class AppController extends ChangeNotifier {
     FleetClaim claim,
     DateTime enteredAt,
   ) async {
+    final target = claim.connection ?? settings.fleetConfig;
+    if (target is TursoConfig) {
+      if (!target.isConfigured) {
+        return;
+      }
+      try {
+        final ok = await tursoSource.scheduleAutoRelease(target, claim);
+        if (ok) {
+          logs.info(
+            'fleet: Turso auto-release timer for ${claim.key} set to '
+            'now + 70 min (server clock).',
+          );
+        } else {
+          logs.warning(
+            'fleet: could not set the Turso auto-release timer for '
+            '${claim.key} (claim changed meanwhile).',
+          );
+        }
+      } on Object catch (error) {
+        logs.warning(
+          'fleet: could not set the Turso auto-release timer for '
+          '${claim.key}: $error',
+        );
+      }
+      return;
+    }
     if (settings.source != AccountSourceKind.appwrite ||
         !settings.appwrite.isConfigured) {
       return;
@@ -410,7 +481,6 @@ class AppController extends ChangeNotifier {
       return;
     }
     try {
-      final target = claim.connection ?? settings.appwrite;
       final response = await releaseScheduler.scheduleRelease(
         target,
         email: email,
@@ -434,8 +504,8 @@ class AppController extends ChangeNotifier {
   Future<TokenCheck> addToken(String token, {String note = 'manual'}) async {
     final check = await accounts.addToken(token, note: note);
     if (check.ok &&
-        settings.source == AccountSourceKind.appwrite &&
-        settings.appwrite.isConfigured) {
+        settings.usesFleetTable &&
+        settings.fleetConfig.isConfigured) {
       final account = Account(
         key: check.login.isEmpty ? token : check.login,
         token: token,
@@ -443,11 +513,12 @@ class AppController extends ChangeNotifier {
         source: AccountSource.appwrite,
       );
       try {
-        await fleet.publish(settings.appwrite, account);
+        await fleet.publish(settings.fleetConfig, account);
         await fetchAppwrite();
       } on Object catch (error) {
         logs.error(
-          'could not add ${check.login} to the Appwrite table: $error',
+          'could not add ${check.login} to the ${settings.source.label} '
+          'table: $error',
         );
       }
     }

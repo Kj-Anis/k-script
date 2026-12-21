@@ -11,6 +11,7 @@ import '../../models/gap.dart';
 import '../../models/pipeline_config.dart';
 import '../app_scope.dart';
 import '../dialogs/appwrite_dialog.dart';
+import '../dialogs/turso_dialog.dart';
 import '../widgets/panel.dart';
 import '../widgets/status_chip.dart';
 
@@ -227,7 +228,7 @@ class _SettingsViewState extends State<SettingsView> {
       builder: (context) => AlertDialog(
         title: const Text('Restore the default pipeline settings?'),
         content: const Text(
-          'Paths, the theme and the Appwrite connection are kept. Every '
+          'Paths, the theme and the fleet connections are kept. Every '
           'pipeline and round value goes back to the CLI defaults.',
         ),
         actions: [
@@ -438,17 +439,38 @@ class _SettingsViewState extends State<SettingsView> {
                     label: const Text('Check TLS'),
                   ),
                 ),
-                const SizedBox(height: 12),
-                Align(
-                  alignment: Alignment.centerLeft,
-                  child: OutlinedButton.icon(
-                    onPressed: () => showDialog<void>(
-                      context: context,
-                      builder: (context) => const AppwriteDialog(),
+                const SizedBox(height: 10),
+                Wrap(
+                  spacing: 10,
+                  runSpacing: 10,
+                  children: [
+                    OutlinedButton.icon(
+                      onPressed: () async {
+                        await showDialog<void>(
+                          context: context,
+                          builder: (context) => const AppwriteDialog(),
+                        );
+                        if (mounted) {
+                          setState(() => _initial = app.settings);
+                        }
+                      },
+                      icon: const Icon(Icons.cloud_outlined, size: 18),
+                      label: const Text('Appwrite connection'),
                     ),
-                    icon: const Icon(Icons.cloud_outlined, size: 18),
-                    label: const Text('Appwrite connection'),
-                  ),
+                    OutlinedButton.icon(
+                      onPressed: () async {
+                        await showDialog<void>(
+                          context: context,
+                          builder: (context) => const TursoDialog(),
+                        );
+                        if (mounted) {
+                          setState(() => _initial = app.settings);
+                        }
+                      },
+                      icon: const Icon(Icons.storage_rounded, size: 18),
+                      label: const Text('Turso connection'),
+                    ),
+                  ],
                 ),
               ],
             ),
@@ -483,13 +505,11 @@ class _SettingsViewState extends State<SettingsView> {
                   contentPadding: EdgeInsets.zero,
                   value: _live,
                   onChanged: (value) => setState(() => _live = value),
-                  title: const Text('Live updates (Realtime)'),
+                  title: const Text('Live updates'),
                   subtitle: const Text(
-                    'Watch the shared table over a WebSocket, so a claim or a '
-                    'release made on another PC shows up here without Fetch. '
-                    'Realtime needs a user session, so KM logs in as the '
-                    'read-only fleet account below; reads and writes still use '
-                    'the API key.',
+                    'Appwrite: watch the shared table over a WebSocket using '
+                    'the read-only fleet account below. Turso: poll the table '
+                    'every 15 seconds (no Appwrite login is used).',
                   ),
                 ),
                 const SizedBox(height: 8),

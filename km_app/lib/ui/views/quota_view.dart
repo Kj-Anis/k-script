@@ -3,7 +3,6 @@ library;
 
 import 'package:flutter/material.dart';
 
-import '../../models/app_settings.dart';
 import '../../models/quota_entry.dart';
 import '../app_scope.dart';
 import '../widgets/empty_state.dart';
@@ -46,7 +45,7 @@ class _QuotaViewState extends State<QuotaView> {
               entry,
         ];
 
-        final resetLabel = app.settings.source == AccountSourceKind.appwrite
+        final resetLabel = app.settings.usesFleetTable
             ? app.accounts.fleetResetLabel
             : app.quota.nextReset;
 
