@@ -82,6 +82,11 @@ class FakeApi implements CodespaceApi {
 
   Codespace? current;
   final List<String> calls = <String>[];
+  final List<({String token, String name})> stopCalls =
+      <({String token, String name})>[];
+
+  /// When greater than zero, the next stop request fails this many times.
+  int stopFailures = 0;
 
   /// Per-token failures thrown from `findCodespace` (simulates a broken token).
   final Map<String, Object> findErrors = <String, Object>{};
@@ -179,6 +184,11 @@ class FakeApi implements CodespaceApi {
   @override
   Future<void> stopCodespace(String token, String name) async {
     calls.add('stop');
+    stopCalls.add((token: token, name: name));
+    if (stopFailures > 0) {
+      stopFailures -= 1;
+      throw StateError('stop failed');
+    }
     final item = current;
     if (item != null) {
       _setState(item, 'Shutdown');

@@ -124,9 +124,24 @@ void main() {
       expect(config.gap.low, 30);
       expect(config.gap.high, 60);
       expect(config.retries, 1);
-      expect(config.stopDelayMinutes, 60);
+      expect(config.stopDelayMinutes, 40);
       expect(config.stopBreakMinutes, 10);
       expect(config.accountLimit, 200);
+    });
+
+    test('an old saved 60-minute timer migrates to the 40-minute default', () {
+      final restored = PipelineConfig.fromJson({
+        'repo': 'o/r',
+        'stopDelayMinutes': 60,
+      });
+      expect(restored.stopDelayMinutes, 40);
+
+      final chosen = PipelineConfig.fromJson({
+        'timerVersion': 2,
+        'repo': 'o/r',
+        'stopDelayMinutes': 60,
+      });
+      expect(chosen.stopDelayMinutes, 60, reason: 'new explicit setting kept');
     });
 
     test('a saved file without the account count gets the default 200', () {
@@ -166,7 +181,7 @@ void main() {
       );
       expect(
         const PipelineConfig(keepaliveMinutes: 70).validate(),
-        anyElement(contains('keepalive must be shorter than the session hour')),
+        anyElement(contains('keepalive must be shorter than the codespace timer')),
       );
       expect(
         const PipelineConfig(refresh: true, noStop: true).validate(),

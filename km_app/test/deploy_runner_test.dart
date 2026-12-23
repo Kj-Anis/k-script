@@ -78,8 +78,8 @@ void main() {
     expect(summary.scheduled.single.codespace, 'cs1');
     expect(
       summary.scheduled.single.due,
-      DateTime.utc(2026, 12, 17, 10),
-      reason: 'due = enteredAt + --stop-delay (60 min by default)',
+      DateTime.utc(2026, 12, 17, 9, 40),
+      reason: 'due = enteredAt + --stop-delay (40 min by default)',
     );
 
     expect(progress, ['1/2 ok=1 failed=0 quota=0', '2/2 ok=1 failed=1 quota=0']);

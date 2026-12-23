@@ -1,5 +1,6 @@
 /// Orchestrates a run: quota filter, account count, parallel passes, the
-/// session-hour round, the refresh pass, quota scan, list and stop-only.
+/// per-account codespace timers, the refresh pass, quota scan, list and
+/// stop-only.
 library;
 
 import 'dart:async';
@@ -28,6 +29,8 @@ import '../models/run_progress.dart';
 import '../models/run_status.dart';
 import '../models/scheduled_check.dart';
 import '../models/turso_config.dart';
+import '../services/codespace_stop_service.dart';
+import '../services/codespace_timer_service.dart';
 import '../services/codespace_api.dart';
 import '../services/deploy_runner.dart';
 import '../services/fleet_ledger.dart';
@@ -64,7 +67,7 @@ class RunController extends ChangeNotifier {
   void Function()? onFleetChanged;
 
   /// Called when one account's codespace has been entered, so the server-side
-  /// 70-minute auto-release can be queued starting from that moment.
+  /// fallback auto-release can be queued starting from that moment.
   Future<void> Function(FleetClaim claim, DateTime enteredAt)?
   onAccountStarted;
 
@@ -72,10 +75,15 @@ class RunController extends ChangeNotifier {
   GhRunner Function(String executable, CancellationToken cancellation)?
   ghRunnerFactory;
 
+  /// Builds one-shot timers for per-account codespace shutdown; tests
+  /// substitute a manually-driven factory.
+  CodespaceTimerFactory? timerFactory;
+
   final Map<String, FleetClaim> _claims = <String, FleetClaim>{};
   final Set<String> _released = <String>{};
   final Set<String> _suspended = <String>{};
   final Set<String> _started = <String>{};
+  final Set<String> _timerStopped = <String>{};
   Completer<void>? _finished;
 
   RunStatus _status = RunStatus.idle;
@@ -156,6 +164,7 @@ class RunController extends ChangeNotifier {
     _released.clear();
     _suspended.clear();
     _started.clear();
+    _timerStopped.clear();
     _finished = Completer<void>();
     _progress = RunProgress(
       total: accounts.length,
@@ -317,8 +326,9 @@ class RunController extends ChangeNotifier {
     unawaited(ledger.release(config, claim, outcome, detail: detail));
   }
 
-  /// Called when one account finishes its session-hour cycle: write the row
-  /// back as inactive (quota untouched) so the next scan can claim it again.
+  /// Called when one account's shutdown timer has finished (or is cancelled):
+  /// write the row back as inactive (quota untouched) so the next scan can
+  /// claim it again.
   Future<void> _releaseCycleAccount(Account account) async {
     final claim = _claims[account.key];
     final ledger = fleet;
@@ -334,6 +344,9 @@ class RunController extends ChangeNotifier {
       claim,
       FleetOutcome.done,
       detail: 'session cycle complete',
+    );
+    logs.info(
+      '${account.label}: session cycle complete; releasing the claim.',
     );
   }
 
@@ -461,6 +474,14 @@ class RunController extends ChangeNotifier {
         break;
       }
 
+      final timers = CodespaceTimerService(
+        clock: clock,
+        log: _log,
+        timerFactory: timerFactory,
+      );
+      final stopService = CodespaceStopService(api: api);
+      var loopCompleted = false;
+
       final deploy = DeployRunner(
         api: api,
         gh: gh,
@@ -489,13 +510,21 @@ class RunController extends ChangeNotifier {
         },
         onResult: (account, result) =>
             _notePassResult(account, result, config),
-        onEntered: _markAccountEntered,
+        onEntered: (account, enteredAt, codespace) =>
+            _markAccountEntered(
+          account,
+          enteredAt,
+          codespace,
+          config,
+          timers,
+          stopService,
+          runtime,
+        ),
       );
 
-      // While a long deploy pass is still starting later accounts, touch the
-      // codespaces that are already up every keepaliveMinutes so GitHub's
-      // default 30-minute idle timeout does not stop them before the
-      // session-hour cycle begins.
+      // While the deploy pass is still working through later accounts and
+      // while earlier accounts wait out their own timer, touch the codespaces
+      // that are already up so GitHub's idle timeout does not close them early.
       Timer? passKeepalive;
       Future<void>? passTouches;
       if (config.keepaliveMinutes > 0) {
@@ -509,7 +538,8 @@ class RunController extends ChangeNotifier {
           }
           final targets = <(Account, String)>[];
           for (final claim in _claims.values) {
-            if (_released.contains(claim.id)) {
+            if (_released.contains(claim.id) ||
+                _timerStopped.contains(claim.id)) {
               continue;
             }
             final row = _rows[claim.key];
@@ -535,63 +565,77 @@ class RunController extends ChangeNotifier {
         });
       }
 
-      final DeploySummary pass;
       try {
-        pass = await deploy.runPass(passAccounts);
-      } finally {
-        passKeepalive?.cancel();
-      }
-      final pendingTouches = passTouches;
-      if (pendingTouches != null) {
-        await pendingTouches;
-      }
-      deployedTotal += pass.ok;
-      failedTotal += pass.failed;
-      quotaTotal += pass.quota;
-      scheduled = pass.scheduled;
-      _progress = _progress.copyWith(
-        done: _progress.total,
-        ok: deployedTotal,
-        failed: failedTotal,
-        quota: quotaTotal,
-        phase: 'deployed',
-      );
-      notifyListeners();
-
-      final morePasses = endless || loopIndex < config.loops;
-      if (config.noStop) {
-        logs.info('leave running: the codespace is not stopped for the round.');
-      } else if (mode == RunMode.refresh) {
-        if (morePasses) {
-          logs.info('skipping the round: loop ${loopIndex + 1}/$loopLabel '
-              'restarts what GitHub stopped in the meantime.');
-        } else {
-          final runner = _roundRunner(gh, config, runtime);
-          _progress = _progress.copyWith(phase: 'refresh');
-          notifyListeners();
-          if (!await runner.refresh(scheduled)) {
-            roundFailures += 1;
+        final DeploySummary pass = await deploy.runPass(passAccounts);
+        final pendingTouches = passTouches;
+        if (pendingTouches != null) {
+          try {
+            await pendingTouches;
+          } on CancelledException {
+            // Stop requested; the outer finally cancels the timers below.
           }
         }
-      } else if (scheduled.isNotEmpty) {
-        final runner = _roundRunner(gh, config, runtime);
-        _progress = _progress.copyWith(phase: 'session hour');
+        deployedTotal += pass.ok;
+        failedTotal += pass.failed;
+        quotaTotal += pass.quota;
+        scheduled = pass.scheduled;
+        _progress = _progress.copyWith(
+          done: _progress.total,
+          ok: deployedTotal,
+          failed: failedTotal,
+          quota: quotaTotal,
+          phase: 'deployed',
+        );
         notifyListeners();
-        if (!await runner.cycle(scheduled, onRelease: _releaseCycleAccount)) {
-          roundFailures += 1;
-        }
-      } else {
-        logs.info('no codespace was entered; nothing to check.');
-      }
 
-      if (!config.noStop) {
-        await _releaseCycleRemainder();
-        onFleetChanged?.call();
-        selected.clear();
-        _claims.clear();
-        _released.clear();
-        _suspended.clear();
-        _started.clear();
+        final morePasses = endless || loopIndex < config.loops;
+        if (config.noStop) {
+          logs.info(
+              'leave running: the codespace is not stopped for the round.');
+        } else if (mode == RunMode.refresh) {
+          if (morePasses) {
+            logs.info('skipping the round: loop ${loopIndex + 1}/$loopLabel '
+                'restarts what GitHub stopped in the meantime.');
+          } else {
+            final runner = _roundRunner(gh, config, runtime);
+            _progress = _progress.copyWith(phase: 'refresh');
+            notifyListeners();
+            if (!await runner.refresh(scheduled)) {
+              roundFailures += 1;
+            }
+          }
+        } else {
+          // Per-account timers run independently of the deploy pass: early
+          // accounts stop while later accounts are still being started.
+          if (timers.pending > 0) {
+            _progress = _progress.copyWith(phase: 'codespace timers');
+            notifyListeners();
+            await Future.any([
+              timers.waitForIdle(),
+              runtime.cancellation.whenCancelled,
+            ]);
+            runtime.throwIfCancelled();
+          } else if (_started.isEmpty) {
+            logs.info('no codespace was entered; nothing to check.');
+          }
+        }
+
+        if (!config.noStop) {
+          await _releaseCycleRemainder();
+          onFleetChanged?.call();
+          selected.clear();
+          _claims.clear();
+          _released.clear();
+          _suspended.clear();
+          _started.clear();
+          _timerStopped.clear();
+        }
+        loopCompleted = true;
+      } finally {
+        passKeepalive?.cancel();
+        if (runtime.isCancelled || !loopCompleted) {
+          timers.cancelAll();
+        }
       }
 
       if (!endless && loopIndex >= config.loops) {
@@ -715,16 +759,55 @@ class RunController extends ChangeNotifier {
     );
   }
 
-  /// Called the moment an account's codespace has been entered, so the row is
-  /// protected from an early release and the server-side 70-minute auto-release
-  /// is queued from that moment. Runs even if the pipeline is stopped or fails
-  /// afterwards.
-  void _markAccountEntered(Account account, DateTime enteredAt, String _) {
+  /// Called the moment an account's codespace has been entered.
+  ///
+  /// Two independent jobs start here: the fleet row's server-side fallback
+  /// timer (so another PC can take over if this PC crashes), and this PC's own
+  /// per-account shutdown timer. The shutdown timer lives in
+  /// [CodespaceTimerService], so starting or stopping one account never blocks
+  /// the deploy pass or another account's timer.
+  void _markAccountEntered(
+    Account account,
+    DateTime enteredAt,
+    String codespace,
+    PipelineConfig config,
+    CodespaceTimerService timers,
+    CodespaceStopService stopService,
+    RunRuntime runtime,
+  ) {
     final claim = _claims[account.key];
-    if (claim == null || _released.contains(claim.id)) {
+    if (claim != null && _released.contains(claim.id)) {
       return;
     }
-    if (!_started.add(claim.id)) {
+    final timerId = claim?.id ?? account.key;
+    if (!_started.add(timerId)) {
+      return;
+    }
+    _rowFor(account)
+      ..codespace = codespace
+      ..state = CodespaceState.available;
+
+    if (!config.noStop && _mode != RunMode.refresh) {
+      final delay = Duration(
+        milliseconds: (config.stopDelayMinutes * 60000).round(),
+      );
+      final due = enteredAt.add(delay);
+      timers.schedule(
+        id: timerId,
+        account: account,
+        codespace: codespace,
+        due: due,
+        onExpired: () => _expireCodespaceTimer(
+          account,
+          codespace,
+          stopService,
+          config,
+          runtime,
+        ),
+      );
+    }
+
+    if (claim == null) {
       return;
     }
     final started = onAccountStarted;
@@ -739,6 +822,54 @@ class RunController extends ChangeNotifier {
         );
       }),
     );
+  }
+
+  /// One account's shutdown timer fired: stop only that account's codespace
+  /// with its own token, then release its fleet row after the configured rest.
+  Future<void> _expireCodespaceTimer(
+    Account account,
+    String codespace,
+    CodespaceStopService stopService,
+    PipelineConfig config,
+    RunRuntime runtime,
+  ) async {
+    final claim = _claims[account.key];
+    final timerId = claim?.id ?? account.key;
+    _timerStopped.add(timerId);
+    final result = await stopService.stop(account, codespace, log: _log);
+    final row = _rowFor(account);
+    if (result.ok) {
+      row.stops += 1;
+      row.state = CodespaceState.stopped;
+      row.next = null;
+      logs.success(
+        '${account.label}: codespace timer expired after '
+        '${number(config.stopDelayMinutes)} min; stopped $codespace with '
+        '${account.login.isEmpty ? account.label : account.login}\'s token.',
+      );
+    } else {
+      row.failures += 1;
+      row.error = result.error;
+      logs.error(
+        '${account.label}: codespace timer expired after '
+        '${number(config.stopDelayMinutes)} min but could not stop '
+        '$codespace: ${result.error}',
+      );
+    }
+    notifyListeners();
+
+    final rest = Duration(
+      milliseconds: (config.stopBreakMinutes * 60000).round(),
+    );
+    if (rest > Duration.zero) {
+      runtime.throwIfCancelled();
+      logs.info(
+        '${account.label}: resting ${number(config.stopBreakMinutes)} min '
+        'before releasing its fleet row ...',
+      );
+      await runtime.sleep(rest);
+    }
+    await _releaseCycleAccount(account);
   }
 
   void _notePassResult(

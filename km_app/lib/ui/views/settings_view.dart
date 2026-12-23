@@ -173,7 +173,7 @@ class _SettingsViewState extends State<SettingsView> {
       retryDelay: Duration(seconds: _int('retryDelay', 20)),
       parallel: _int('parallel', 3),
       gap: _gap(base.gap),
-      stopDelayMinutes: _double('stopDelay', 60),
+      stopDelayMinutes: _double('stopDelay', 40),
       stopBreakMinutes: _double('stopBreak', 10),
       noStop: _noStop,
       refresh: _refresh,
@@ -591,11 +591,11 @@ class _SettingsViewState extends State<SettingsView> {
           ),
           const SizedBox(height: 18),
           Panel(
-            title: 'Retries, parallelism and the session hour',
+            title: 'Retries, parallelism and codespace timers',
             subtitle:
-                'The round stops a session after the hour, rests, and '
-                'starts it again as a fresh session. Parallelism is capped at '
-                '3, with 30-60 s between starts.',
+                'Each account gets its own timer when its codespace is '
+                'entered; when it fires that codespace is stopped with the '
+                'account token without waiting for the other accounts.',
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.stretch,
               children: [
@@ -607,8 +607,8 @@ class _SettingsViewState extends State<SettingsView> {
                 ]),
                 const SizedBox(height: 12),
                 _row([
-                  _field('stopDelay', 'Session hour (min)'),
-                  _field('stopBreak', 'Rest before restart (min)'),
+                  _field('stopDelay', 'Codespace timer (min)'),
+                  _field('stopBreak', 'Rest after stop (min)'),
                   _field('maxCycles', 'Max checks (0 = endless)', digits: true),
                   _field('keepalive', 'Keepalive (min, 0 = off)'),
                   _field('loops', 'Loops (0 = endless)', digits: true),
@@ -624,13 +624,13 @@ class _SettingsViewState extends State<SettingsView> {
                 ]),
                 const SizedBox(height: 4),
                 Text(
-                  'Every cycle stops the codespaces after the session hour, '
-                  'rests, then releases the shared rows back to free so the '
-                  'next cycle/Run scans and claims again. Keepalive touches '
-                  'each codespace every N minutes to hold GitHub\'s default '
-                  '30-minute idle timeout off (must be shorter than the '
-                  'session hour). Refresh and "leave running" contradict each '
-                  'other.',
+                  'Every account timer stops its codespace with that '
+                  'account\'s GitHub token, rests, then releases the shared '
+                  'row back to free so the next cycle/Run scans and claims '
+                  'again. Keepalive touches each codespace every N minutes to '
+                  'hold GitHub\'s default 30-minute idle timeout off (must be '
+                  'shorter than the codespace timer). Refresh and "leave '
+                  'running" contradict each other.',
                   style: Theme.of(context).textTheme.bodySmall
                       ?.copyWith(color: scheme.onSurfaceVariant),
                 ),

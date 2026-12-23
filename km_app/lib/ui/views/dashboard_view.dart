@@ -95,10 +95,9 @@ class DashboardView extends StatelessWidget {
                     icon: Icons.call_split_rounded,
                   ),
                   StatTile(
-                    label: 'Session hour',
+                    label: 'Codespace timer',
                     value: '${number(config.stopDelayMinutes)} min',
-                    caption: 'rest ${number(config.stopBreakMinutes)} min '
-                        'before a fresh session',
+                    caption: 'each account stops on its own timer',
                     icon: Icons.timer_outlined,
                   ),
                 ],
@@ -517,8 +516,8 @@ class _RunTable extends StatelessWidget {
       title: 'Accounts in this run',
       subtitle: rows.isEmpty
           ? 'Run an account list to populate this table.'
-          : '${rows.length} account(s) reported by the deploy pass and the '
-              'session-hour round.',
+          : '${rows.length} account(s) reported by the deploy pass and their '
+              'per-account codespace timers.',
       child: rows.isEmpty
           ? const EmptyState(
               icon: Icons.dns_outlined,

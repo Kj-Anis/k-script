@@ -112,8 +112,8 @@ The dashboard is the `main()` of the CLI:
 | CLI | App |
 | --- | --- |
 | `--parallel 3` | *Parallel accounts* (max 3, 30–60 s between starts) |
-| `--stop-delay 60` | *Session hour*; the round queues `enteredAt + 60 min` |
-| `--stop-break 10` | *Rest before restart* |
+| `--stop-delay 40` | *Codespace timer*; each account queues `enteredAt + 40 min` as its own timer |
+| `--stop-break 10` | *Rest after stop* before releasing its fleet row |
 | `--max-cycles`, `--loops`, `--no-stop` | the round section of Settings |
 | `--refresh`, `--stop-only`, `--quota-scan`, `--list` | the *What to do* selector |
 | `--repo`, `--codespace`, `--machine`, `--port`, `--clone`, `--deploy`, `--worker` | the Pipeline section |
@@ -177,23 +177,27 @@ The rules a run follows:
    If another PC committed the same row first, the server answers
    `409 transaction_conflict`, so exactly one PC gets the account and the other
    moves on to the next one.
-4. Deploy the claimed accounts (the parallel pool still applies). Each
-   account runs its own session-hour cycle: at `stopDelayMinutes` (60 min from
-   when its codespace was entered) it is stopped, rests `stopBreakMinutes`
-   (10 min), then its claim is released back to `status = inactive` with
-   `claimedBy` cleared and quota kept (`lastResult: session cycle complete`).
-   Quota exhaustion writes `quota = no` + `resetAt` (1st of next month)
-   immediately; a dead token becomes `status = suspend`.
-   With `loops = 1` the Run ends after that cycle (press Run again to scan and
-   claim afresh); `loops = 0` (endless) or `>1` starts the next cycle by
-   scanning the table again and claiming up to the account limit. The optional
-   `keepaliveMinutes` touches each codespace during the deploy pass and during
-   the session hour so GitHub's default 30-minute idle timeout stays untouched
-   but never stops it early.
+4. Deploy the claimed accounts (the parallel pool still applies). The moment
+   an account's codespace is entered, `CodespaceTimerService` gives that
+   account its own independent timer at `stopDelayMinutes` (40 min by default
+   from entry). A timer firing for one account calls
+   `CodespaceStopService`, which stops only that account's codespace with its
+   own GitHub token, so deploy/start work for the other accounts is never
+   blocked or serialized behind a timer. After `stopBreakMinutes` (10 min rest)
+   its claim is released back to `status = inactive` with `claimedBy` cleared
+   and quota kept (`lastResult: session cycle complete`). Quota exhaustion
+   writes `quota = no` + `resetAt` (1st of next month) immediately; a dead token
+   becomes `status = suspend`. With `loops = 1` the Run ends after all account
+   timers finish (press Run again to scan and claim afresh); `loops = 0`
+   (endless) or `>1` starts the next cycle by scanning the table again and
+   claiming up to the account limit. The optional `keepaliveMinutes` touches
+   each codespace during the deploy pass and while waiting for its timer so
+   GitHub's default 30-minute idle timeout stays untouched but never stops it
+   early.
 5. A claim older than the *stale claim* window (4 h by default, Settings →
    Fleet identity) is treated as abandoned by a crashed PC and may be taken
-   over. An active row is kept until the local session-hour cycle or the
-   server-side 70-minute auto-release returns it to `inactive`.
+   over. An active row is kept until its per-account timer releases it or the
+   server-side 70-minute fallback auto-release returns it to `inactive`.
 
 *Save to token file* copies the free, in-quota fleet accounts into the shared
 JSON so the CLI and the browser GUI see the same list; busy, suspended and
@@ -224,11 +228,26 @@ verified against GitHub first, then published as a new row.
   70-minute timer returns it to `inactive`; claims that never entered a
   codespace are released immediately.
 
+### Local 40-minute codespace shutdown timers (per account)
+
+Each account gets its own in-app timer as soon as its codespace is entered.
+The timer manager (`lib/services/codespace_timer_service.dart`) runs all
+accounts' timers concurrently and independently; when one fires,
+`lib/services/codespace_stop_service.dart` stops that account's codespace via
+GitHub's stop-codespace endpoint using that account's own token (with a few
+retries for transient failures). This happens while the deploy pass is still
+starting later accounts, so one account's timer never delays the sequence of
+the other 99 accounts. The timer length is *Codespace timer (min)* in Settings
+(default 40; old saved 60 defaults are migrated once to 40). After the optional
+rest (`stopBreakMinutes`) the fleet row is conditionally released to
+`inactive` using the claim stamp guard.
+
 ### Server-side 70-minute auto-release (per account, from codespace start)
 
-Each account gets its **own** timer started when its codespace is entered, so
-an active row goes back to `inactive` 70 minutes later even if KM is closed or
-crashed. When `DeployRunner` reports an account as entered (`result.ok` with
+The server-side timer is a crash fallback, independent of the local 40-minute
+codespace shutdown timer. Each account gets its **own** timer started when its
+codespace is entered, so an active row goes back to `inactive` 70 minutes later
+even if KM is closed or crashed. When `DeployRunner` reports an account as entered (`result.ok` with
 `enteredAt`), `RunController` calls `AppController._scheduleAccountRelease`,
 which logs in as the fleet user (`AppwriteSession`) and calls the existing
 `wallet-actions` function's `schedule-fleet-release` action with:

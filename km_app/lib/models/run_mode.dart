@@ -4,7 +4,7 @@ library;
 enum RunMode {
   deploy(
     'Deploy & recycle',
-    'Deploy every eligible account, then keep the session-hour round going.',
+    'Deploy every eligible account with an independent shutdown timer for each codespace.',
     needsGh: true,
   ),
   refresh(

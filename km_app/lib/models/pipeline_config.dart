@@ -36,7 +36,7 @@ class PipelineConfig {
     this.retryDelay = const Duration(seconds: 20),
     this.parallel = 3,
     this.gap = Gap.defaultParallel,
-    this.stopDelayMinutes = 60,
+    this.stopDelayMinutes = 40,
     this.stopBreakMinutes = 10,
     this.noStop = false,
     this.refresh = false,
@@ -102,10 +102,12 @@ class PipelineConfig {
   /// `--parallel-gap`: seconds between two parallel starts.
   final Gap gap;
 
-  /// `--stop-delay`: minutes until the round checks a session.
+  /// `--stop-delay`: minutes from entering a codespace until its independent
+  /// shutdown timer fires.
   final double stopDelayMinutes;
 
-  /// `--stop-break`: minutes a stopped session rests before it restarts.
+  /// `--stop-break`: minutes a stopped session rests before its fleet row is
+  /// released / restarted.
   final double stopBreakMinutes;
 
   /// `--no-stop`: leave the codespace running.
@@ -192,7 +194,7 @@ class PipelineConfig {
     if (keepaliveMinutes > 0 &&
         stopDelayMinutes > 0 &&
         keepaliveMinutes >= stopDelayMinutes) {
-      errors.add('keepalive must be shorter than the session hour');
+      errors.add('keepalive must be shorter than the codespace timer');
     }
     if (refresh && noStop) {
       errors.add('refresh and "leave running" contradict each other');
@@ -272,6 +274,8 @@ class PipelineConfig {
   }
 
   Map<String, dynamic> toJson() => {
+        // Version 2 moved the old 60-minute default to the 40-minute timer.
+        'timerVersion': 2,
         'repo': repo,
         'machine': machine,
         'codespaceName': codespaceName,
@@ -304,6 +308,11 @@ class PipelineConfig {
 
   factory PipelineConfig.fromJson(Map<String, dynamic> json) {
     const fallback = PipelineConfig();
+    final savedDelay = _double(json['stopDelayMinutes']);
+    final migratedTimer = json['timerVersion'] == 2;
+    final stopDelay = savedDelay == null
+        ? fallback.stopDelayMinutes
+        : (!migratedTimer && savedDelay == 60 ? 40.0 : savedDelay);
     return PipelineConfig(
       repo: _string(json['repo']) ?? fallback.repo,
       machine: _string(json['machine']),
@@ -323,7 +332,7 @@ class PipelineConfig {
       retryDelay: _duration(json['retryDelay'], fallback.retryDelay),
       parallel: _int(json['parallel']) ?? fallback.parallel,
       gap: Gap.fromJson(json['gap']),
-      stopDelayMinutes: _double(json['stopDelayMinutes']) ?? fallback.stopDelayMinutes,
+      stopDelayMinutes: stopDelay,
       stopBreakMinutes: _double(json['stopBreakMinutes']) ?? fallback.stopBreakMinutes,
       noStop: json['noStop'] == true,
       refresh: json['refresh'] == true,
