@@ -174,13 +174,9 @@ class TursoFleetSource extends FleetSource {
     return _mapRow(result.rows.first);
   }
 
-  @override
-  Future<FleetRow> updateRow(
-    TursoConfig config,
-    String id,
+  static ({List<String> sets, List<Object?> args}) _assignments(
     Map<String, dynamic> data,
-  ) async {
-    final client = _client(config);
+  ) {
     final sets = <String>[];
     final args = <Object?>[];
     for (final entry in data.entries) {
@@ -205,17 +201,54 @@ class TursoFleetSource extends FleetSource {
       sets.add('"autoReleaseAt" = NULL');
     }
     sets.add('"updatedAt" = $_now');
-    args.add(id);
+    return (sets: sets, args: args);
+  }
+
+  @override
+  Future<FleetRow> updateRow(
+    TursoConfig config,
+    String id,
+    Map<String, dynamic> data,
+  ) async {
+    final client = _client(config);
+    final update = _assignments(data);
     final result = await client.execute(
-      'UPDATE github_accounts SET ${sets.join(', ')} '
+      'UPDATE github_accounts SET ${update.sets.join(', ')} '
       'WHERE id = ? RETURNING $_selectColumns',
-      args: args,
+      args: [...update.args, id],
     );
     if (result.rows.isEmpty) {
       return FleetRow(id: id, login: '', token: '');
     }
     return _mapRow(result.rows.first) ??
         FleetRow(id: id, login: '', token: '');
+  }
+
+  /// Conditional release: only the active owner with the same claim timestamp
+  /// may write. An auto-released row that another PC re-claimed is untouched.
+  @override
+  Future<FleetRow?> releaseRow(
+    TursoConfig config,
+    String id,
+    Map<String, dynamic> data, {
+    required String machine,
+    required String claimStamp,
+  }) async {
+    if (machine.trim().isEmpty || claimStamp.isEmpty) {
+      return null;
+    }
+    final client = _client(config);
+    final update = _assignments(data);
+    final result = await client.execute(
+      'UPDATE github_accounts SET ${update.sets.join(', ')} '
+      "WHERE id = ? AND status = 'active' AND claimedBy = ? "
+      'AND lastRunAt = ? RETURNING $_selectColumns',
+      args: [...update.args, id, machine.trim(), claimStamp],
+    );
+    if (result.rows.isEmpty) {
+      return null;
+    }
+    return _mapRow(result.rows.first);
   }
 
   @override

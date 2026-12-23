@@ -373,6 +373,42 @@ void main() {
       expect(stored.claimedBy, isEmpty);
     });
 
+    test('a late release leaves a newer claim untouched', () async {
+      final setup = build([row('a')]);
+      final acquired = await setup.ledger.acquire(config);
+      final oldClaim = acquired.claims.single;
+
+      // The row auto-released and another PC claimed it with a newer stamp.
+      final later = DateTime.utc(2026, 12, 17, 10);
+      await setup.source.updateRow(config, 'a', {
+        FleetColumns.status: FleetStatus.active.wire,
+        FleetColumns.claimedBy: 'DESKTOP-2',
+        FleetColumns.claimedAt: isoStamp(later),
+        FleetColumns.lastRunAt: isoStamp(later),
+        FleetColumns.lastResult: 'PC-2 is working',
+      });
+
+      final ok = await setup.ledger.release(
+        config,
+        oldClaim,
+        FleetOutcome.done,
+        detail: 'late finish',
+      );
+
+      expect(ok, isFalse);
+      final stored = setup.source.rows.single;
+      expect(stored.status, FleetStatus.active);
+      expect(stored.claimedBy, 'DESKTOP-2');
+      expect(stored.lastRunAt, later);
+      expect(stored.lastResult, 'PC-2 is working');
+      expect(
+        setup.log.any(
+          (line) => line.contains('left the newer owner untouched'),
+        ),
+        isTrue,
+      );
+    });
+
     test('the run stop gives every claim back', () async {
       final setup = build([row('a'), row('b')]);
       final acquired = await setup.ledger.acquire(config);

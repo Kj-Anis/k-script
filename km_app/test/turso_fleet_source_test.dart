@@ -8,6 +8,7 @@ import 'dart:io';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:km_app/models/fleet_claim.dart';
 import 'package:km_app/models/fleet_row.dart';
+import 'package:km_app/models/fleet_status.dart';
 import 'package:km_app/models/turso_config.dart';
 import 'package:km_app/services/tls_service.dart';
 import 'package:km_app/services/turso_fleet_source.dart';
@@ -19,6 +20,7 @@ class FakeHrana {
   final List<({String sql, List<Object?> args})> executes = [];
   bool claimWins = true;
   bool scheduleWins = true;
+  bool releaseWins = true;
 
   static Future<FakeHrana> start() async {
     final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
@@ -128,6 +130,23 @@ class FakeHrana {
         results.add(_executeResult(
           cols: const ['id'],
           rows: scheduleWins ? const [{'id': 'acc1'}] : const [],
+        ));
+      } else if (trimmed.startsWith('UPDATE github_accounts') &&
+          sql.contains("status = 'active'") &&
+          sql.contains('claimedBy = ?') &&
+          sql.contains('lastRunAt = ?')) {
+        results.add(_executeResult(
+          cols: _accountCols,
+          rows: releaseWins
+              ? [
+                  {
+                    ..._account,
+                    'status': 'inactive',
+                    'claimedBy': '',
+                    'lastResult': 'done',
+                  },
+                ]
+              : const [],
         ));
       } else if (trimmed.startsWith('UPDATE github_accounts')) {
         results.add(_executeResult(cols: _accountCols, rows: [_account]));
@@ -246,5 +265,53 @@ void main() {
     expect(call.sql, contains('"autoReleaseAt" = NULL'));
     expect(call.sql, contains('"updatedAt" = strftime'));
     expect(call.sql, isNot(contains('"lastRunAt" = ?')));
+  });
+
+  test('releaseRow only writes while the same owner holds the claim',
+      () async {
+    await setUpFake();
+    addTearDown(fake.close);
+    final cfg = TursoConfig(
+      databaseUrl: 'http://127.0.0.1:${fake.port}',
+      authToken: 'tok',
+    );
+    const stamp = '2026-12-22T10:00:00.000Z';
+    final data = <String, dynamic>{
+      'status': 'inactive',
+      'quota': 'yes',
+      'resetAt': null,
+      'claimedBy': '',
+      'claimedAt': null,
+      'lastRunAt': '2026-01-01T00:00:00.000+00:00',
+      'lastResult': 'done',
+    };
+
+    final released = await source.releaseRow(
+      cfg,
+      'acc1',
+      data,
+      machine: 'PC-A',
+      claimStamp: stamp,
+    );
+    expect(released?.status, FleetStatus.inactive);
+    final call = fake.executes.single;
+    expect(call.sql, contains("WHERE id = ? AND status = 'active'"));
+    expect(call.sql, contains('AND claimedBy = ?'));
+    expect(call.sql, contains('AND lastRunAt = ?'));
+    expect(call.sql, contains('"autoReleaseAt" = NULL'));
+    expect(call.sql, contains('"lastRunAt" = strftime'));
+    expect(call.args.sublist(call.args.length - 3), ['acc1', 'PC-A', stamp]);
+
+    fake.releaseWins = false;
+    expect(
+      await source.releaseRow(
+        cfg,
+        'acc1',
+        data,
+        machine: 'PC-A',
+        claimStamp: stamp,
+      ),
+      isNull,
+    );
   });
 }

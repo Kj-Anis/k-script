@@ -6,8 +6,9 @@
 ///    up (or `resetAt`, the 1st of the next month, has passed);
 ///  * claiming goes through [FleetSource.claimRow]: one atomic conditional
 ///    update, so of two PCs racing for one account exactly one wins;
-///  * releasing writes `status = inactive` again — `suspend` when GitHub no
-///    longer accepts the token;
+///  * releasing writes `status = inactive` again - `suspend` when GitHub no
+///    longer accepts the token - with a guard on `claimedBy` + `lastRunAt`, so
+///    a late release never overwrites a newer claim by another PC;
 ///  * a claim older than [staleAfter] is abandoned (the PC crashed) and is
 ///    taken over instead of blocking the account for good.
 library;
@@ -280,8 +281,22 @@ class FleetLedger {
     required String what,
   }) async {
     final connection = claim.connection ?? config;
+    final machine = claim.row.claimedBy.trim();
+    final claimStamp =
+        claim.row.lastRunAt?.toUtc().toIso8601String() ?? '';
     try {
-      await source.updateRow(connection, claim.id, data);
+      final fresh = await source.releaseRow(
+        connection,
+        claim.id,
+        data,
+        machine: machine,
+        claimStamp: claimStamp,
+      );
+      if (fresh == null) {
+        log('fleet: ${claim.key} was already released or reclaimed; '
+            'left the newer owner untouched.');
+        return false;
+      }
       log('fleet: ${claim.key} released ($what)');
       return true;
     } on Object catch (error) {
