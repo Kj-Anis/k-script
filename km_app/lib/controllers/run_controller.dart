@@ -19,6 +19,7 @@ import '../models/codespace_state.dart';
 import '../models/fleet_acquisition.dart';
 import '../models/fleet_claim.dart';
 import '../models/fleet_outcome.dart';
+import '../models/fleet_row.dart';
 import '../models/pipeline_config.dart';
 import '../models/pipeline_result.dart';
 import '../models/round_row.dart';
@@ -109,6 +110,13 @@ class RunController extends ChangeNotifier {
   Future<void> get finished => _finished?.future ?? Future<void>.value();
 
   double get elapsedFraction => _progress.fraction;
+
+  /// True when this run works on claimed Turso fleet rows: quota belongs in
+  /// github_accounts (quota/resetAt), never in the local quota JSON file.
+  bool get _usesFleetQuota {
+    final config = fleetConfig?.call();
+    return fleet != null && config != null && config.isConfigured;
+  }
 
   /// Validate, claim the run and start it in the background.
   ///
@@ -388,18 +396,22 @@ class RunController extends ChangeNotifier {
           cancellation: runtime.cancellation,
         );
 
-    for (final account in accounts) {
-      final until = quota.accountBlocked(account);
-      if (until.isNotEmpty) {
-        logs.warning('${account.label}: no quota left; skipped until $until '
-            '(next monthly reset).', account: account.label);
+    if (!_usesFleetQuota) {
+      for (final account in accounts) {
+        final until = quota.accountBlocked(account);
+        if (until.isNotEmpty) {
+          logs.warning('${account.label}: no quota left; skipped until $until '
+              '(next monthly reset).', account: account.label);
+        }
       }
     }
 
-    final eligible = [
-      for (final account in accounts)
-        if (quota.accountBlocked(account).isEmpty) account,
-    ];
+    final eligible = _usesFleetQuota
+        ? accounts
+        : [
+            for (final account in accounts)
+              if (quota.accountBlocked(account).isEmpty) account,
+          ];
     if (eligible.isEmpty) {
       _summary = 'every account is out of quota; nothing to run before '
           '${accounts.isEmpty ? nextQuotaReset(clock.nowUtc()) : quota.accountBlocked(accounts.first)}.';
@@ -440,7 +452,7 @@ class RunController extends ChangeNotifier {
 
       final passAccounts = [
         for (final account in selected)
-          if (quota.accountBlocked(account).isEmpty &&
+          if ((_usesFleetQuota || quota.accountBlocked(account).isEmpty) &&
               !_suspended.contains(account.key))
             account,
       ];
@@ -457,6 +469,7 @@ class RunController extends ChangeNotifier {
         config: config,
         runtime: runtime,
         log: _log,
+        writeQuotaJournal: !_usesFleetQuota,
         onProgress: ({
           required int done,
           required int total,
@@ -684,6 +697,7 @@ class RunController extends ChangeNotifier {
       config: config,
       runtime: runtime,
       log: _log,
+      writeQuotaJournal: !_usesFleetQuota,
       onRow: _mergeRow,
     );
   }
@@ -751,9 +765,13 @@ class RunController extends ChangeNotifier {
       row.quota = 'suspended';
       row.failures += 1;
       _reportClaim(account, FleetOutcome.suspended, detail: result.error);
+    } else if (_usesFleetQuota && result.status == 402) {
+      row.quota = 'used up';
+      row.failures += 1;
+      _reportClaim(account, FleetOutcome.quota, detail: result.error);
     } else {
       final until = quota.accountBlocked(account);
-      if (until.isNotEmpty) {
+      if (!_usesFleetQuota && until.isNotEmpty) {
         row.quota = 'used up';
         _reportClaim(account, FleetOutcome.quota, detail: 'until $until');
       } else {
@@ -770,11 +788,15 @@ class RunController extends ChangeNotifier {
       if (row.suspended) {
         _reportClaim(claim.account, FleetOutcome.suspended, detail: row.error);
       } else if (row.quota == 'used up') {
-        final until = quota.accountBlocked(claim.account);
+        final until = _usesFleetQuota
+            ? ''
+            : quota.accountBlocked(claim.account);
         _reportClaim(
           claim.account,
           FleetOutcome.quota,
-          detail: until.isEmpty ? '' : 'until $until',
+          detail: row.error.isNotEmpty
+              ? row.error
+              : (until.isEmpty ? '' : 'until $until'),
         );
       }
     }
@@ -827,10 +849,42 @@ class RunController extends ChangeNotifier {
     notifyListeners();
   }
 
+  Future<void> _markFleetQuotaRow(Account account, String reason) async {
+    final ledger = fleet;
+    final config = fleetConfig?.call();
+    if (ledger == null || config == null || !config.isConfigured) return;
+    try {
+      final page = await ledger.snapshot(config);
+      final login = account.login.trim().toLowerCase();
+      final key = account.key.trim().toLowerCase();
+      FleetRow? row;
+      for (final item in page.rows) {
+        final itemLogin = item.login.trim().toLowerCase();
+        if (item.id == account.key ||
+            (login.isNotEmpty && itemLogin == login) ||
+            (key.isNotEmpty && itemLogin == key)) {
+          row = item;
+          break;
+        }
+      }
+      if (row == null) return;
+      await ledger.source.updateRow(config, row.id, {
+        FleetColumns.quota: 'no',
+        FleetColumns.resetAt: nextQuotaResetMoment(clock.nowUtc()),
+        FleetColumns.lastResult: 'quota used up: $reason',
+      });
+      onFleetChanged?.call();
+    } on Object catch (error) {
+      logs.warning('fleet: could not write quota block for ${account.key}: '
+          '$error');
+    }
+  }
+
   Future<void> _quotaScan(
     List<Account> accounts,
     RunRuntime runtime,
   ) async {
+    final fleetMode = _usesFleetQuota;
     for (var index = 0; index < accounts.length; index++) {
       runtime.throwIfCancelled();
       final account = accounts[index];
@@ -841,22 +895,35 @@ class RunController extends ChangeNotifier {
         final running = codespaces
             .where((item) => item.state == CodespaceState.available)
             .length;
-        await quota.touch(account.key, account: account.login);
-        final entry = quota.entry(account.key);
-        final blocked = quota.blockedUntil(account.key);
-        if (blocked.isNotEmpty) {
-          logs.warning('${account.key} (${account.login}): '
-              '${codespaces.length} codespace(s), $running running; blocked '
-              'until $blocked.');
+        if (!fleetMode) {
+          await quota.touch(account.key, account: account.login);
+          final entry = quota.entry(account.key);
+          final blocked = quota.blockedUntil(account.key);
+          if (blocked.isNotEmpty) {
+            logs.warning('${account.key} (${account.login}): '
+                '${codespaces.length} codespace(s), $running running; blocked '
+                'until $blocked.');
+          } else {
+            final savedUntil = entry?.until ?? '';
+            logs.info('${account.key} (${account.login}): '
+                '${codespaces.length} codespace(s), $running running; quota '
+                '${entry?.quota ?? 'unknown'}'
+                '${savedUntil.isEmpty ? '' : ' (saved, until $savedUntil)'}');
+          }
         } else {
           logs.info('${account.key} (${account.login}): '
-              '${codespaces.length} codespace(s), $running running; quota '
-              '${entry?.quota ?? 'unknown'}'
-              '${(entry?.until ?? '').isEmpty ? '' : ' (saved, until ${entry!.until})'}');
+              '${codespaces.length} codespace(s), $running running; quota is '
+              'read from the fleet table.');
         }
       } on ApiError catch (error) {
-        logs.error('${account.key}: could not list codespaces: '
-            '${error.message}');
+        if (fleetMode && isQuotaError(error)) {
+          await _markFleetQuotaRow(account, error.message);
+          logs.warning('${account.key} (${account.login}): quota used up; '
+              'fleet row marked quota=no.');
+        } else {
+          logs.error('${account.key}: could not list codespaces: '
+              '${error.message}');
+        }
       } on Object catch (error) {
         logs.error('${account.key}: quota scan failed: $error');
       }

@@ -84,7 +84,9 @@ class AppController extends ChangeNotifier {
       settings = await settingsStore.load();
       _resolvePaths();
       _buildServices();
-      await quota.load();
+      if (!settings.usesFleetTable) {
+        await quota.load();
+      }
       await accounts.loadFile();
       logs.info('settings: ${AppPaths.settingsFile.path}');
       if (resolvedGhPath != null) {
@@ -212,10 +214,15 @@ class AppController extends ChangeNotifier {
     if (pathsChanged || tlsChanged) {
       _resolvePaths();
       _buildServices();
-      await quota.load();
+      if (!next.usesFleetTable) {
+        await quota.load();
+      }
       await accounts.loadFile();
     } else {
       accounts.setSource(next.source);
+      if (sourceChanged && !next.usesFleetTable) {
+        await quota.load();
+      }
       if (ghChanged) {
         resolvedGhPath = GhLocator.locate(explicit: next.ghPath);
       }

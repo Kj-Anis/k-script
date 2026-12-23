@@ -37,6 +37,7 @@ class RoundRunner {
     required this.runtime,
     required this.log,
     required this.onRow,
+    this.writeQuotaJournal = true,
   });
 
   final CodespaceApi api;
@@ -49,6 +50,9 @@ class RoundRunner {
 
   /// Called after every merged check so the UI table updates live.
   final void Function(AccountRoundRow row) onRow;
+
+  /// False for the Turso fleet source: do not read/write local quota JSON.
+  final bool writeQuotaJournal;
 
   Duration get _stopDelay =>
       Duration(milliseconds: (config.stopDelayMinutes * 60000).round());
@@ -488,7 +492,9 @@ class RoundRunner {
         try {
           final result = await _pipeline(rt).run(account);
           if (result.ok) {
-            await quota.markOk(account.key, account: account.login);
+            if (writeQuotaJournal) {
+              await quota.markOk(account.key, account: account.login);
+            }
             outcome.deploys += 1;
             if (result.codespace.isNotEmpty) {
               outcome.codespace = result.codespace;
@@ -514,11 +520,13 @@ class RoundRunner {
           }
           break;
         } on QuotaBlocked catch (error) {
-          await quota.markBlocked(
-            account.key,
-            error.message,
-            account: account.login,
-          );
+          if (writeQuotaJournal) {
+            await quota.markBlocked(
+              account.key,
+              error.message,
+              account: account.login,
+            );
+          }
           rt.log('$name: the monthly quota is used up; dropped from the '
               'round.');
           outcome
@@ -605,11 +613,13 @@ class RoundRunner {
           ..failures = 1;
       }
     } on QuotaBlocked catch (error) {
-      await quota.markBlocked(
-        account.key,
-        error.message,
-        account: account.login,
-      );
+      if (writeQuotaJournal) {
+        await quota.markBlocked(
+          account.key,
+          error.message,
+          account: account.login,
+        );
+      }
       outcome
         ..ok = false
         ..quota = true
@@ -761,11 +771,13 @@ class RoundRunner {
       }
       rt.log('touched');
     } on QuotaBlocked catch (error) {
-      await quota.markBlocked(
-        account.key,
-        error.message,
-        account: account.login,
-      );
+      if (writeQuotaJournal) {
+        await quota.markBlocked(
+          account.key,
+          error.message,
+          account: account.login,
+        );
+      }
       rt.log('quota-blocked: ${error.message}');
     } on CancelledException {
       rethrow;

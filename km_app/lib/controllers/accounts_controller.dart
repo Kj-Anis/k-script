@@ -97,11 +97,15 @@ class AccountsController extends ChangeNotifier {
     return null;
   }
 
-  /// Accounts that may run now: not blocked by the monthly quota, and — when
-  /// the shared Turso fleet is the source — free and in quota in the table.
+  /// Accounts that may run now. For the Turso source this comes straight from
+  /// the fetched fleet rows (`status=inactive`, token present, quota available
+  /// or resetAt already passed); the local quota journal is ignored. The token
+  /// file source keeps its local journal check.
   List<Account> get eligible => [
     for (final account in active)
-      if (quota.accountBlocked(account).isEmpty && _fleetAllows(account))
+      if ((_source == AccountSourceKind.turso ||
+              quota.accountBlocked(account).isEmpty) &&
+          _fleetAllows(account))
         account,
   ];
 
@@ -114,8 +118,8 @@ class AccountsController extends ChangeNotifier {
       return true;
     }
     return row.status == FleetStatus.inactive &&
-        row.quotaAvailable &&
-        row.hasToken;
+        row.hasToken &&
+        row.quotaUsableAt(ledger.clock.nowUtc());
   }
 
   int get blockedCount => active.length - eligible.length;
@@ -143,7 +147,9 @@ class AccountsController extends ChangeNotifier {
 
   List<Account> get blockedAccounts => [
     for (final account in active)
-      if (!_fleetAllows(account) || quota.accountBlocked(account).isNotEmpty)
+      if (!_fleetAllows(account) ||
+          (_source == AccountSourceKind.tokenFile &&
+              quota.accountBlocked(account).isNotEmpty))
         account,
   ];
 
@@ -305,7 +311,14 @@ class AccountsController extends ChangeNotifier {
     notifyListeners();
   }
 
-  String blockedUntil(Account account) => quota.accountBlocked(account);
+  /// The fleet source reads quota/resetAt directly from Turso rows, so the
+  /// local quota journal is only consulted for the token-file source.
+  String blockedUntil(Account account) {
+    if (_source == AccountSourceKind.turso) {
+      return '';
+    }
+    return quota.accountBlocked(account);
+  }
 
   void refreshFromStores() => notifyListeners();
 }

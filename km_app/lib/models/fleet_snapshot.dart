@@ -38,14 +38,19 @@ class FleetSnapshot {
   ];
 
   /// Free accounts whose quota is gone until the next monthly reset.
-  List<FleetRow> get outOfQuota => [
+  /// Rows whose resetAt has already passed are claimable again.
+  List<FleetRow> outOfQuotaAt(DateTime now) => [
     for (final row in free)
-      if (!row.quotaAvailable) row,
+      if (!row.quotaUsableAt(now)) row,
   ];
 
+  List<FleetRow> get outOfQuota => outOfQuotaAt(DateTime.now().toUtc());
+
   /// Free accounts that may run right now.
-  List<FleetRow> get ready => [
+  List<FleetRow> readyAt(DateTime now) => [
     for (final row in free)
-      if (row.quotaAvailable) row,
+      if (row.quotaUsableAt(now)) row,
   ];
+
+  List<FleetRow> get ready => readyAt(DateTime.now().toUtc());
 }

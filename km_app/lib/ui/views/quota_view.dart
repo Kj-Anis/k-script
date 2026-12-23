@@ -1,8 +1,11 @@
-/// The shared quota journal: which account is blocked and until when.
+/// Quota state: read straight from the Turso fleet rows for the fleet source,
+/// or from the legacy local quota journal for the token-file source.
 library;
 
 import 'package:flutter/material.dart';
 
+import '../../core/clock.dart';
+import '../../models/fleet_row.dart';
 import '../../models/quota_entry.dart';
 import '../app_scope.dart';
 import '../widgets/empty_state.dart';
@@ -32,22 +35,38 @@ class _QuotaViewState extends State<QuotaView> {
     final app = AppScope.of(context);
 
     return ListenableBuilder(
-      listenable: app.run,
+      listenable: Listenable.merge([app.run, app.accounts]),
       builder: (context, _) {
         final scheme = Theme.of(context).colorScheme;
+        final fleetMode = app.settings.usesFleetTable;
         final needle = _search.text.trim().toLowerCase();
-        final entries = [
-          for (final entry in app.quota.entries)
-            if (needle.isEmpty ||
-                entry.key.toLowerCase().contains(needle) ||
-                entry.account.toLowerCase().contains(needle) ||
-                entry.note.toLowerCase().contains(needle))
-              entry,
-        ];
+        final entries = fleetMode
+            ? const <QuotaEntry>[]
+            : [
+                for (final entry in app.quota.entries)
+                  if (needle.isEmpty ||
+                      entry.key.toLowerCase().contains(needle) ||
+                      entry.account.toLowerCase().contains(needle) ||
+                      entry.note.toLowerCase().contains(needle))
+                    entry,
+              ];
+        final fleetRows = fleetMode
+            ? [
+                for (final row in app.accounts.fleet.outOfQuota)
+                  if (needle.isEmpty ||
+                      row.id.toLowerCase().contains(needle) ||
+                      row.login.toLowerCase().contains(needle) ||
+                      row.lastResult.toLowerCase().contains(needle))
+                    row,
+              ]
+            : const <FleetRow>[];
 
-        final resetLabel = app.settings.usesFleetTable
+        final resetLabel = fleetMode
             ? app.accounts.fleetResetLabel
             : app.quota.nextReset;
+        final entryCount = fleetMode
+            ? app.accounts.fleet.outOfQuota.length
+            : app.quota.entries.length;
 
         return SingleChildScrollView(
           padding: const EdgeInsets.fromLTRB(24, 8, 24, 32),
@@ -57,9 +76,13 @@ class _QuotaViewState extends State<QuotaView> {
               StatGrid(
                 children: [
                   StatTile(
-                    label: 'Journal entries',
-                    value: '${app.quota.entries.length}',
-                    caption: app.quota.jsonFile.uri.pathSegments.last,
+                    label: fleetMode ? 'Fleet out of quota' : 'Journal entries',
+                    value: fleetMode
+                        ? '${app.accounts.outOfQuotaCount}'
+                        : '$entryCount',
+                    caption: fleetMode
+                        ? 'Turso github_accounts'
+                        : app.quota.jsonFile.uri.pathSegments.last,
                     icon: Icons.receipt_long_outlined,
                   ),
                   StatTile(
@@ -87,63 +110,104 @@ class _QuotaViewState extends State<QuotaView> {
               ),
               const SizedBox(height: 18),
               Panel(
-                title: 'Quota journal',
-                subtitle: 'JSON is the source of truth; the CSV is rewritten for '
-                    'the browser GUI. A block clears itself on the first of the '
-                    'month.',
+                title: fleetMode ? 'Fleet quota (Turso)' : 'Quota journal',
+                subtitle: fleetMode
+                    ? 'Fetched directly from the Turso fleet table '
+                        '(github_accounts.quota / resetAt). No local JSON file '
+                        'is read or written.'
+                    : 'JSON is the source of truth; the CSV is rewritten for '
+                        'the browser GUI. A block clears itself on the first of '
+                        'the month.',
                 trailing: Wrap(
                   spacing: 8,
                   children: [
                     IconButton(
-                      tooltip: 'Reload the quota files',
+                      tooltip: fleetMode
+                          ? 'Fetch the fleet table'
+                          : 'Reload the quota files',
                       icon: const Icon(Icons.refresh_rounded),
-                      onPressed: () => app.refreshAccounts(),
+                      onPressed: fleetMode
+                          ? () => app.fetchFleet()
+                          : () => app.refreshAccounts(),
                     ),
                     SizedBox(
                       width: 230,
                       child: TextField(
                         controller: _search,
                         onChanged: (_) => setState(() {}),
-                        decoration: InputDecoration(
+                        decoration: const InputDecoration(
                           isDense: true,
                           hintText: 'Filter entries',
                           prefixIcon:
-                              const Icon(Icons.search_rounded, size: 20),
+                              Icon(Icons.search_rounded, size: 20),
                         ),
                       ),
                     ),
                   ],
                 ),
-                child: app.quota.isEmpty
-                    ? const EmptyState(
-                        icon: Icons.receipt_long_outlined,
-                        title: 'No quota recorded',
-                        message: 'The journal fills up during a run: every '
-                            'account that runs out of monthly quota is written '
-                            'here with the date it may run again.',
-                      )
-                    : Column(
-                        children: [
-                          _Header(),
-                          const SizedBox(height: 4),
-                          ConstrainedBox(
-                            constraints: const BoxConstraints(maxHeight: 560),
-                            child: ListView.separated(
-                              shrinkWrap: true,
-                              itemCount: entries.length,
-                              separatorBuilder: (_, _) => Divider(
-                                height: 1,
-                                color: scheme.outlineVariant
-                                    .withValues(alpha: 0.45),
+                child: fleetMode
+                    ? (fleetRows.isEmpty
+                        ? EmptyState(
+                            icon: Icons.receipt_long_outlined,
+                            title: friendlyEmptyTitle(needle.isNotEmpty),
+                            message: needle.isNotEmpty
+                                ? 'Nothing matched the filter.'
+                                : 'Every free fleet row currently has quota. '
+                                    'Rows with quota=no and resetAt appear '
+                                    'here until the reset date.',
+                          )
+                        : Column(
+                            children: [
+                              _Header(),
+                              const SizedBox(height: 4),
+                              ConstrainedBox(
+                                constraints:
+                                    const BoxConstraints(maxHeight: 560),
+                                child: ListView.separated(
+                                  shrinkWrap: true,
+                                  itemCount: fleetRows.length,
+                                  separatorBuilder: (_, _) => Divider(
+                                    height: 1,
+                                    color: scheme.outlineVariant
+                                        .withValues(alpha: 0.45),
+                                  ),
+                                  itemBuilder: (context, index) =>
+                                      _FleetQuotaRow(row: fleetRows[index]),
+                                ),
                               ),
-                              itemBuilder: (context, index) =>
-                                  _EntryRow(entry: entries[index]),
-                            ),
-                          ),
-                        ],
-                      ),
+                            ],
+                          ))
+                    : (app.quota.entries.isEmpty
+                        ? const EmptyState(
+                            icon: Icons.receipt_long_outlined,
+                            title: 'No quota recorded',
+                            message: 'The journal fills up during a run: every '
+                                'account that runs out of monthly quota is '
+                                'written here with the date it may run again.',
+                          )
+                        : Column(
+                            children: [
+                              _Header(),
+                              const SizedBox(height: 4),
+                              ConstrainedBox(
+                                constraints:
+                                    const BoxConstraints(maxHeight: 560),
+                                child: ListView.separated(
+                                  shrinkWrap: true,
+                                  itemCount: entries.length,
+                                  separatorBuilder: (_, _) => Divider(
+                                    height: 1,
+                                    color: scheme.outlineVariant
+                                        .withValues(alpha: 0.45),
+                                  ),
+                                  itemBuilder: (context, index) =>
+                                      _EntryRow(entry: entries[index]),
+                                ),
+                              ),
+                            ],
+                          )),
               ),
-              if (app.quota.loadError != null) ...[
+              if (!fleetMode && app.quota.loadError != null) ...[
                 const SizedBox(height: 14),
                 Text(
                   app.quota.loadError!,
@@ -157,6 +221,9 @@ class _QuotaViewState extends State<QuotaView> {
     );
   }
 }
+
+String friendlyEmptyTitle(bool filtered) =>
+    filtered ? 'Nothing matched' : 'No account is out of quota';
 
 class _Header extends StatelessWidget {
   @override
@@ -180,6 +247,89 @@ class _Header extends StatelessWidget {
           Expanded(flex: 4, child: Text('STATE', style: style)),
           Expanded(flex: 3, child: Text('CHECKED', style: style)),
           Expanded(flex: 5, child: Text('NOTE', style: style)),
+        ],
+      ),
+    );
+  }
+}
+
+class _FleetQuotaRow extends StatelessWidget {
+  const _FleetQuotaRow({required this.row});
+
+  final FleetRow row;
+
+  @override
+  Widget build(BuildContext context) {
+    final scheme = Theme.of(context).colorScheme;
+    final mono = TextStyle(
+      fontFamily: 'Consolas',
+      fontSize: 12.5,
+      color: scheme.onSurfaceVariant,
+    );
+    final reset = row.resetAt;
+    final state = reset == null
+        ? 'no quota'
+        : 'no quota until ${formatDate(reset.toLocal())}';
+    final lastRun = row.lastRunAt;
+    final checked = lastRun == null ? '-' : formatStamp(lastRun.toLocal());
+
+    return Padding(
+      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+      child: Row(
+        children: [
+          Expanded(
+            flex: 2,
+            child: Text(
+              row.id,
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: mono,
+            ),
+          ),
+          Expanded(
+            flex: 3,
+            child: Text(
+              row.login.isEmpty ? '-' : row.login,
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: const TextStyle(fontWeight: FontWeight.w600),
+            ),
+          ),
+          Expanded(
+            flex: 4,
+            child: Align(
+              alignment: Alignment.centerLeft,
+              child: StatusChip(
+                label: state,
+                tone: StatusTone.warning,
+                icon: Icons.hourglass_bottom_rounded,
+              ),
+            ),
+          ),
+          Expanded(
+            flex: 3,
+            child: Tooltip(
+              message: checked,
+              child: Text(
+                checked,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: mono,
+              ),
+            ),
+          ),
+          Expanded(
+            flex: 5,
+            child: Text(
+              row.lastResult.isEmpty ? '-' : row.lastResult,
+              maxLines: 2,
+              overflow: TextOverflow.ellipsis,
+              style: Theme.of(context).textTheme.bodySmall?.copyWith(
+                    color: scheme.onSurfaceVariant,
+                    height: 1.35,
+                  ),
+            ),
+          ),
         ],
       ),
     );

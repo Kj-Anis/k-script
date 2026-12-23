@@ -81,6 +81,7 @@ class DeployRunner {
     this.onProgress,
     this.onResult,
     this.onEntered,
+    this.writeQuotaJournal = true,
   });
 
   final CodespaceApi api;
@@ -93,6 +94,10 @@ class DeployRunner {
   final PassProgress? onProgress;
   final PassResult? onResult;
   final PassEntered? onEntered;
+
+  /// False for the Turso fleet source: quota lives in github_accounts rows and
+  /// must not be written to a local codespaces-quota.json file.
+  final bool writeQuotaJournal;
 
   Future<DeploySummary> runPass(List<Account> accounts) async {
     final total = accounts.length;
@@ -205,16 +210,18 @@ class DeployRunner {
       accountLog.throwIfCancelled();
       try {
         final result = await pipeline.run(account);
-        if (result.ok) {
+        if (result.ok && writeQuotaJournal) {
           await quota.markOk(account.key, account: account.login);
         }
         return result;
       } on QuotaBlocked catch (error) {
-        await quota.markBlocked(
-          account.key,
-          error.message,
-          account: account.login,
-        );
+        if (writeQuotaJournal) {
+          await quota.markBlocked(
+            account.key,
+            error.message,
+            account: account.login,
+          );
+        }
         return PipelineResult(ok: false, error: error.message, status: 402);
       } on CancelledException {
         rethrow;
