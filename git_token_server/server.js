@@ -53,7 +53,8 @@ const GITHUB_API_BASE = String(process.env.GITHUB_API_BASE || 'https://api.githu
 const CRON_SECRET = String(process.env.CRON_SECRET || '')
 const REVIEW_DELAY_MS = 12 * 60 * 60 * 1000
 const POOL_DELAY_MS = 2 * 60 * 60 * 1000
-const RECHECK_AFTER_MS = 6 * 60 * 60 * 1000
+const RECHECK_AFTER_MS = 60 * 60 * 1000
+const PENDING_POOL_NOTE = 'pending token: ready to claim (12h review pending)'
 const SESSION_DAYS = 30
 const DEFAULT_REWARD = 2.5
 const MIN_WITHDRAWAL = 50
@@ -660,40 +661,35 @@ async function mirrorPoolAccount(token, { pendingOnly = false } = {}) {
   const uploadIso = normalizeDate(token.addedAt) || normalizeDate(token.createdAt) || nowIso()
   const first = normalizeDate(token.verifiedAt) || uploadIso
   const last = normalizeDate(token.lastCheckedAt) || normalizeDate(token.verifiedAt) || uploadIso
-  const readyMs = Date.parse(uploadIso) + POOL_DELAY_MS
-  const future = readyMs > Date.now()
-  const resultNote = future
-    ? `pending token: usable after ${new Date(readyMs).toISOString().slice(0, 19).replace('T', ' ')} UTC (2h from upload)`
-    : 'pending token: 2h passed, ready to claim'
   if (pendingOnly) {
+    // Pending tokens are usable by KM immediately; the 12-hour GitHub review
+    // still runs later and moves the token to VALID or INVALID.
     await execute(
       `INSERT INTO github_accounts
          (id, userId, login, name, tokenId, token, firstVerifiedAt, lastVerifiedAt,
           status, quota, resetAt, claimedBy, claimedAt, lastRunAt, lastResult,
           autoReleaseAt, ownerUserId, updatedAt)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'inactive', ?, ?, '', NULL, NULL, ?, NULL, ?, ?)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'inactive', 'yes', NULL, '', NULL, NULL, ?, NULL, ?, ?)
        ON CONFLICT(id) DO UPDATE SET
          userId = excluded.userId,
          login = excluded.login,
          name = COALESCE(excluded.name, github_accounts.name),
          tokenId = excluded.tokenId,
          token = excluded.token,
-         ownerUserId = excluded.ownerUserId,
+         ownerUserId = COALESCE(excluded.ownerUserId, github_accounts.ownerUserId),
          quota = CASE WHEN github_accounts.status = 'inactive'
                        AND github_accounts.lastResult LIKE 'pending token:%'
-                      THEN excluded.quota ELSE github_accounts.quota END,
+                      THEN 'yes' ELSE github_accounts.quota END,
          resetAt = CASE WHEN github_accounts.status = 'inactive'
                          AND github_accounts.lastResult LIKE 'pending token:%'
-                        THEN excluded.resetAt ELSE github_accounts.resetAt END,
+                        THEN NULL ELSE github_accounts.resetAt END,
          lastResult = CASE WHEN github_accounts.status = 'inactive'
                             AND github_accounts.lastResult LIKE 'pending token:%'
                            THEN excluded.lastResult ELSE github_accounts.lastResult END,
          updatedAt = excluded.updatedAt`,
       [
         id, login, login, token.githubName || null, token.id, raw,
-        uploadIso, uploadIso, future ? 'no' : 'yes',
-        future ? new Date(readyMs).toISOString() : null,
-        resultNote, token.userId || null, nowIso(),
+        uploadIso, uploadIso, PENDING_POOL_NOTE, token.userId || null, nowIso(),
       ],
       false,
     )
@@ -759,15 +755,29 @@ async function recordOutbox(event, tokenId, payload) {
 
 let tickRunning = false
 
+async function promoteHeldPendingRows() {
+  const result = await execute(
+    `UPDATE github_accounts
+     SET quota = 'yes',
+         resetAt = NULL,
+         lastResult = ?,
+         updatedAt = ?
+     WHERE status = 'inactive'
+       AND quota = 'no'
+       AND lastResult LIKE 'pending token:%'`,
+    [PENDING_POOL_NOTE, nowIso()],
+    false,
+  )
+  return result.affected
+}
+
 async function processPendingPool() {
-  const cutoff = new Date(Date.now() - POOL_DELAY_MS).toISOString()
+  // No 2-hour hold: any PENDING token without a pool row is mirrored at once.
   const pending = await query(
     `SELECT * FROM tokens
      WHERE status = 'PENDING'
-       AND COALESCE(addedAt, createdAt) <= ?
        AND NOT EXISTS (SELECT 1 FROM github_accounts ga WHERE ga.tokenId = tokens.id)
      ORDER BY COALESCE(addedAt, createdAt) ASC LIMIT 30`,
-    [cutoff],
   )
   let mirrored = 0
   for (const token of pending) {
@@ -778,7 +788,57 @@ async function processPendingPool() {
       console.error('pool sync failed', token.id, e.message)
     }
   }
-  return { pending: pending.length, mirrored }
+  const promoted = await promoteHeldPendingRows()
+  return { pending: pending.length, mirrored, promoted }
+}
+
+/**
+ * KM writes `status = 'suspend'` straight into github_accounts when it sees a
+ * suspended GitHub account. Mirror that decision back into the user's token
+ * immediately (INVALID + credit reversal + balance rebuild) so the client app
+ * shows the rejection on its next poll.
+ */
+async function syncPoolSuspensions(userId = null) {
+  let sql = `SELECT a.id AS poolId, a.login AS poolLogin, a.tokenId AS poolTokenId,
+                    a.lastResult AS poolLastResult, t.*
+             FROM github_accounts a
+             JOIN tokens t ON t.id = a.tokenId
+             WHERE a.status = 'suspend' AND t.status <> 'INVALID'`
+  const args = []
+  if (userId) {
+    sql += ' AND t.userId = ?'
+    args.push(userId)
+  }
+  sql += ' ORDER BY a.updatedAt ASC LIMIT 100'
+  const rows = await query(sql, args)
+  let processed = 0
+  for (const row of rows) {
+    const rawReason = String(row.poolLastResult || '').trim()
+    const reason = /suspend|block/i.test(rawReason)
+      ? clean(rawReason, 256)
+      : `GitHub account suspended (${clean(rawReason || 'pool row marked suspend', 200)})`
+    try {
+      await rejectTokenRow(row, reason, { reverseCredits: row.status === 'VALID' })
+      processed += 1
+    } catch (e) {
+      console.error('pool suspension sync failed', row.id, e.message)
+    }
+  }
+  return { processed }
+}
+
+let fleetStateRunning = false
+
+async function syncFleetState() {
+  if (fleetStateRunning) return { skipped: true }
+  fleetStateRunning = true
+  try {
+    const promoted = await promoteHeldPendingRows()
+    const suspensions = await syncPoolSuspensions()
+    return { ok: true, promoted, suspensions }
+  } finally {
+    fleetStateRunning = false
+  }
 }
 
 async function approveTokenRow(token, { reward = null, reason = 'Approved' } = {}) {
@@ -899,7 +959,7 @@ async function processRechecks() {
      WHERE status = 'VALID'
        AND (lastCheckedAt IS NULL OR lastCheckedAt <= ?)
        AND rawValue IS NOT NULL AND rawValue <> ''
-     ORDER BY COALESCE(lastCheckedAt, verifiedAt, createdAt) ASC LIMIT 8`,
+     ORDER BY COALESCE(lastCheckedAt, verifiedAt, createdAt) ASC LIMIT 12`,
     [cutoff],
   )
   const tally = { checked: 0, rejected: 0, skipped: 0 }
@@ -937,10 +997,11 @@ async function runTick() {
   if (tickRunning) return { skipped: true }
   tickRunning = true
   try {
+    const fleet = await syncFleetState()
     const pool = await processPendingPool()
     const reviews = await processDueReviews()
     const rechecks = await processRechecks()
-    return { ok: true, pool, reviews, rechecks }
+    return { ok: true, fleet, pool, reviews, rechecks }
   } finally {
     tickRunning = false
   }
@@ -1157,6 +1218,7 @@ async function handleRequest(req, res) {
   if (method === 'GET' && pathname === '/v1/tokens') {
     const session = await requireUser(req, res)
     if (!session) return
+    await syncPoolSuspensions(session.user.id)
     const rows = await query('SELECT * FROM tokens WHERE userId = ? ORDER BY createdAt DESC', [session.user.id])
     return send(res, 200, { ok: true, total: rows.length, tokens: rows.map((t) => tokenDto(t, true)) })
   }
@@ -1227,6 +1289,7 @@ async function handleRequest(req, res) {
       false,
     )
     const row = (await query('SELECT * FROM tokens WHERE id = ?', [id]))[0]
+    await mirrorPoolAccount(row, { pendingOnly: true })
     await recordOutbox('token-pending', id, { tokenId: id, userId: session.user.id, login: verdict.login })
     return send(res, 201, { ok: true, token: tokenDto(row, true) })
   }
@@ -1235,6 +1298,7 @@ async function handleRequest(req, res) {
   if (tokenMatch) {
     const session = await requireUser(req, res)
     if (!session) return
+    if (method === 'GET') await syncPoolSuspensions(session.user.id)
     const id = decodeURIComponent(tokenMatch[1])
     const rows = await query('SELECT * FROM tokens WHERE id = ? AND userId = ? LIMIT 1', [id, session.user.id])
     if (rows.length === 0) return fail(res, 404, 'Token not found.', 'not_found')
@@ -1251,6 +1315,7 @@ async function handleRequest(req, res) {
   if (method === 'GET' && pathname === '/v1/balance') {
     const session = await requireUser(req, res)
     if (!session) return
+    await syncPoolSuspensions(session.user.id)
     const rows = await query('SELECT * FROM balances WHERE userId = ? LIMIT 1', [session.user.id])
     const balance = rows.length > 0 ? rows[0] : await refreshBalance(session.user.id)
     const statusRows = await query('SELECT status, COUNT(*) AS n FROM tokens WHERE userId = ? GROUP BY status', [session.user.id])
@@ -1883,13 +1948,24 @@ const server = http.createServer((req, res) => {
 server.listen(PORT, '0.0.0.0', () => {
   console.log(`GitToken API listening on 0.0.0.0:${PORT}`)
   if (process.env.AUTO_TICK !== '0') {
+    // Fast loop: promote any legacy held pending rows and mirror KM's suspend
+    // decisions into the user's token immediately (10s), without running the
+    // heavier GitHub review/recheck sweep.
+    setInterval(() => {
+      syncFleetState().then((result) => {
+        if (result && !result.skipped && ((result.suspensions?.processed || 0) > 0 || (result.promoted || 0) > 0)) {
+          console.log('fleet-sync', JSON.stringify(result))
+        }
+      }).catch((e) => console.error('fleet-sync error', e.message))
+    }, 10 * 1000).unref?.()
     setInterval(() => {
       runTick().then((result) => {
         if (result && !result.skipped) {
           const r = result.reviews || {}
           const p = result.pool || {}
           const c = result.rechecks || {}
-          if ((r.due || 0) > 0 || (p.mirrored || 0) > 0 || (c.rejected || 0) > 0) {
+          const f = result.fleet || {}
+          if ((r.due || 0) > 0 || (p.mirrored || 0) > 0 || (c.rejected || 0) > 0 || (f.suspensions?.processed || 0) > 0) {
             console.log('tick', JSON.stringify(result))
           }
         }

@@ -38,18 +38,26 @@ never receives a Turso token: it authenticates as a user and calls this API.
 
 Every minute (unless `AUTO_TICK=0`):
 
-1. `PENDING` tokens uploaded at least 2 hours ago are mirrored into
-   `github_accounts` as claimable pool rows (`status=inactive`, `quota=yes`,
-   `ownerUserId` set).
+1. `PENDING` tokens are mirrored into `github_accounts` **immediately on
+   submit** as claimable pool rows (`status=inactive`, `quota=yes`,
+   `resetAt=NULL`, `ownerUserId` set). There is no 2-hour hold. Any legacy held
+   pending rows are promoted every 10 seconds.
 2. `PENDING` tokens due after 12 hours are re-checked against GitHub. Valid
    tokens become `VALID` and receive the idempotent `tx_<tokenId>` credit;
    invalid/suspended tokens become `INVALID` and their pool row becomes
    `suspend` (never auto-deleted).
-3. `VALID` tokens older than 6 hours since `lastCheckedAt` are re-checked. A
+3. `VALID` tokens older than 1 hour since `lastCheckedAt` are re-checked. A
    later suspension, revocation, expiry, or login change moves the token to
    `INVALID`, reverses its `TOKEN_VERIFIED` credit, recomputes the balance, and
    marks the pool row `suspend`. Non-suspension 403 responses (SAML/IP policy,
    rate limits) are skipped rather than treated as abuse.
+4. **KM-to-app suspension sync:** KM sets `github_accounts.status='suspend'` when
+   it sees a suspended GitHub account. A 10-second sync loop (plus an on-read
+   sync before `/v1/tokens` and `/v1/balance`) mirrors that decision into the
+   user's `tokens` row immediately: `status=INVALID`, `rewardAmount=0`, credit
+   reversed, balance rebuilt, and `failureReason` populated. The Android client
+   polls every 15 seconds while signed in so the rejected status appears in the
+   app without a restart.
 
 ## Environment
 
