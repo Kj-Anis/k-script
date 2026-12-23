@@ -178,6 +178,12 @@ function numOf(value, fallback = 0) {
   const n = Number(value)
   return Number.isFinite(n) ? n : fallback
 }
+function intParam(value, fallback, min, max) {
+  if (value === null || value === undefined || value === '') return fallback
+  const parsed = Number(value)
+  if (!Number.isFinite(parsed)) return fallback
+  return Math.min(max, Math.max(min, Math.trunc(parsed)))
+}
 function clean(str, max) {
   const text = String(str ?? '').trim()
   return text.length > max ? text.slice(0, max) : text
@@ -308,6 +314,188 @@ function withdrawalDto(w) {
     processedAt: w.processedAt || null,
     transactionId: w.transactionId || null,
     note: w.note || null,
+  }
+}
+
+/* -------------------------------------------------------------------------- */
+/* admin DTOs                                                                 */
+/* -------------------------------------------------------------------------- */
+
+function parseLabels(value) {
+  try {
+    const parsed = JSON.parse(value || '[]')
+    if (Array.isArray(parsed)) return parsed.map((item) => String(item))
+  } catch { /* ignore */ }
+  return []
+}
+
+function adminUserDto(u) {
+  const blocked = !!(u.status && u.status !== 'active')
+  const labels = parseLabels(u.labels)
+  return {
+    id: u.id,
+    name: u.name || '',
+    email: u.email || '',
+    phone: '',
+    status: blocked ? 'blocked' : 'active',
+    blocked,
+    labels,
+    role: u.role || 'user',
+    registration: u.createdAt || null,
+    accessedAt: u.updatedAt || null,
+    emailVerification: !blocked,
+    hasPassword: !!(u.passwordHash && u.passwordHash !== ''),
+  }
+}
+
+function adminTokenDto(t, reveal = false) {
+  return {
+    id: t.id,
+    userId: t.userId,
+    maskedValue: t.maskedValue || '',
+    rawValue: reveal ? (t.rawValue || null) : null,
+    provider: t.provider || 'GITHUB',
+    note: t.note || null,
+    status: t.status || 'INVALID',
+    rewardAmount: numOf(t.rewardAmount),
+    addedAt: t.addedAt || null,
+    submittedDate: t.submittedDate || null,
+    githubUsername: t.githubUsername || null,
+    githubName: t.githubName || null,
+    verifyAfter: t.verifyAfter || null,
+    verifiedAt: t.verifiedAt || null,
+    failureReason: t.failureReason || null,
+  }
+}
+
+function adminTransactionDto(t) {
+  return {
+    id: t.id,
+    userId: t.userId,
+    type: t.type || '',
+    amount: numOf(t.amount),
+    title: t.title || 'Transaction',
+    tokenId: t.tokenId || null,
+    timestamp: t.timestamp || null,
+  }
+}
+
+function adminGithubDto(a) {
+  let scopes = []
+  const raw = String(a.scopes || '').trim()
+  if (raw) {
+    try {
+      const parsed = JSON.parse(raw)
+      if (Array.isArray(parsed)) scopes = parsed.map((item) => String(item))
+      else scopes = raw.split(',').map((item) => item.trim()).filter(Boolean)
+    } catch {
+      scopes = raw.split(',').map((item) => item.trim()).filter(Boolean)
+    }
+  }
+  return {
+    id: a.id,
+    login: a.login || '',
+    name: a.name || null,
+    avatarUrl: a.avatarUrl || null,
+    email: a.email || null,
+    publicRepos: intOf(a.publicRepos, 0),
+    scopes,
+    firstVerifiedAt: a.firstVerifiedAt || null,
+    lastVerifiedAt: a.lastVerifiedAt || null,
+    tokenId: a.tokenId || null,
+    tokenExpiresAt: a.tokenExpiresAt || null,
+  }
+}
+
+function emptyBalanceDto() {
+  return {
+    available: 0,
+    totalEarned: 0,
+    thisMonthEarned: 0,
+    withdrawn: 0,
+    monthKey: null,
+    updatedAt: null,
+  }
+}
+
+function adminBalanceDto(b) {
+  if (!b) return emptyBalanceDto()
+  return {
+    available: numOf(b.available),
+    totalEarned: numOf(b.totalEarned),
+    thisMonthEarned: numOf(b.thisMonthEarned),
+    withdrawn: numOf(b.withdrawn),
+    monthKey: b.monthKey || null,
+    updatedAt: b.updatedAt || null,
+  }
+}
+
+async function summarizeAdminUsers(users) {
+  if (!users.length) return []
+  const ids = users.map((u) => u.id)
+  const placeholders = ids.map(() => '?').join(',')
+  const [balances, tokens, accounts] = await Promise.all([
+    query(`SELECT * FROM balances WHERE userId IN (${placeholders})`, ids),
+    query(`SELECT userId, status, verifyAfter FROM tokens WHERE userId IN (${placeholders})`, ids),
+    query(
+      `SELECT ownerUserId, login, name, lastVerifiedAt FROM github_accounts
+       WHERE ownerUserId IN (${placeholders})
+       ORDER BY lastVerifiedAt DESC`,
+      ids,
+    ),
+  ])
+  const balancesBy = new Map(balances.map((b) => [b.userId, b]))
+  const tokensBy = new Map()
+  for (const token of tokens) {
+    if (!tokensBy.has(token.userId)) tokensBy.set(token.userId, [])
+    tokensBy.get(token.userId).push(token)
+  }
+  const accountsBy = new Map()
+  for (const account of accounts) {
+    if (!accountsBy.has(account.ownerUserId)) accountsBy.set(account.ownerUserId, [])
+    accountsBy.get(account.ownerUserId).push(account)
+  }
+  const now = Date.now()
+  return users.map((user) => {
+    const counts = { total: 0, valid: 0, pending: 0, invalid: 0 }
+    let pendingDue = 0
+    for (const token of tokensBy.get(user.id) || []) {
+      counts.total += 1
+      if (token.status === 'VALID') counts.valid += 1
+      else if (token.status === 'PENDING') {
+        counts.pending += 1
+        const deadline = Date.parse(token.verifyAfter || '')
+        if (Number.isFinite(deadline) && deadline <= now) pendingDue += 1
+      } else {
+        counts.invalid += 1
+      }
+    }
+    const github = accountsBy.get(user.id) || []
+    return {
+      ...adminUserDto(user),
+      tokens: counts,
+      balance: adminBalanceDto(balancesBy.get(user.id)),
+      githubLogin: github[0]?.login || null,
+      githubName: github[0]?.name || null,
+      githubCount: github.length,
+      pendingDue,
+    }
+  })
+}
+
+function adminConfigDocument(row) {
+  return {
+    id: row.id,
+    key: row.key,
+    dailyTokenTarget: row.dailyTokenTarget === undefined ? null : row.dailyTokenTarget,
+    rewardPerToken: row.rewardPerToken === undefined ? null : row.rewardPerToken,
+    locked: row.locked === null || row.locked === undefined ? null : !!Number(row.locked),
+    message: row.message ?? null,
+    reason: row.reason ?? null,
+    minSupportedVersionCode: row.minSupportedVersionCode ?? null,
+    latestVersionCode: row.latestVersionCode ?? null,
+    updateUrl: row.updateUrl ?? null,
+    updatedAt: row.updatedAt || null,
   }
 }
 
@@ -1173,31 +1361,173 @@ async function handleRequest(req, res) {
   if (pathname === '/v1/admin/overview' && method === 'GET') {
     const session = await requireAdmin(req, res)
     if (!session) return
-    const users = await query('SELECT COUNT(*) AS n FROM users')
-    const tokens = await query("SELECT status, COUNT(*) AS n FROM tokens GROUP BY status")
-    const withdrawals = await query("SELECT status, COUNT(*) AS n FROM withdrawals GROUP BY status")
-    return send(res, 200, { ok: true, users: users[0].n, tokens, withdrawals })
+    const nowIsoValue = nowIso()
+    const currentMonth = monthKeyOf(nowIsoValue)
+    const userRows = await query(
+      "SELECT COUNT(*) AS total, SUM(CASE WHEN status IS NOT NULL AND status <> 'active' THEN 1 ELSE 0 END) AS blocked FROM users",
+    )
+    const totalUsers = Number(userRows[0]?.total || 0)
+    const blockedUsers = Number(userRows[0]?.blocked || 0)
+    const statusRows = await query('SELECT status, COUNT(*) AS n FROM tokens GROUP BY status')
+    const tokenCounts = { total: 0, valid: 0, pending: 0, invalid: 0 }
+    for (const row of statusRows) {
+      const count = Number(row.n || 0)
+      tokenCounts.total += count
+      if (row.status === 'VALID') tokenCounts.valid = count
+      else if (row.status === 'PENDING') tokenCounts.pending = count
+      else if (row.status === 'INVALID') tokenCounts.invalid = count
+    }
+    const balanceRows = await query('SELECT * FROM balances')
+    let available = 0
+    let totalEarned = 0
+    let thisMonthEarned = 0
+    let withdrawn = 0
+    for (const row of balanceRows) {
+      available += numOf(row.available)
+      totalEarned += numOf(row.totalEarned)
+      withdrawn += numOf(row.withdrawn)
+      if (row.monthKey === currentMonth) thisMonthEarned += numOf(row.thisMonthEarned)
+    }
+    const dueRows = await query(
+      "SELECT COUNT(*) AS n FROM tokens WHERE status = 'PENDING' AND verifyAfter IS NOT NULL AND verifyAfter <= ?",
+      [nowIsoValue],
+    )
+    const round2 = (value) => Math.round(value * 100) / 100
+    return send(res, 200, {
+      ok: true,
+      users: totalUsers,
+      activeUsers: Math.max(0, totalUsers - blockedUsers),
+      blockedUsers,
+      tokens: tokenCounts,
+      money: {
+        available: round2(available),
+        totalEarned: round2(totalEarned),
+        thisMonthEarned: round2(thisMonthEarned),
+        withdrawn: round2(withdrawn),
+      },
+      pendingReviews: tokenCounts.pending,
+      pendingDue: Number(dueRows[0]?.n || 0),
+      balancesTracked: balanceRows.length,
+    })
   }
 
   if (pathname === '/v1/admin/users' && method === 'GET') {
     const session = await requireAdmin(req, res)
     if (!session) return
+    const limit = intParam(url.searchParams.get('limit'), 24, 1, 100)
+    const offset = intParam(url.searchParams.get('offset'), 0, 0, Number.MAX_SAFE_INTEGER)
+    const search = clean(url.searchParams.get('search'), 128)
+    const sort = clean(url.searchParams.get('sort'), 16)
+    let where = ''
+    const args = []
+    if (search) {
+      where = "WHERE lower(COALESCE(name, '')) LIKE ? OR lower(COALESCE(email, '')) LIKE ?"
+      const like = `%${search.toLowerCase()}%`
+      args.push(like, like)
+    }
+    const order = sort === 'name'
+      ? 'ORDER BY name COLLATE NOCASE ASC'
+      : sort === 'email'
+        ? 'ORDER BY lower(email) ASC'
+        : 'ORDER BY createdAt DESC'
+    const totalRows = await query(`SELECT COUNT(*) AS n FROM users ${where}`, args)
     const rows = await query(
-      `SELECT id, email, name, role, status, createdAt, updatedAt,
-              CASE WHEN passwordHash IS NOT NULL AND passwordHash <> '' THEN 1 ELSE 0 END AS hasPassword
-       FROM users ORDER BY createdAt ASC`,
+      `SELECT * FROM users ${where} ${order} LIMIT ? OFFSET ?`,
+      [...args, limit, offset],
     )
     return send(res, 200, {
       ok: true,
-      users: rows.map((u) => ({
-        id: u.id,
-        email: u.email || '',
-        name: u.name || '',
-        role: u.role || 'user',
-        status: u.status || 'active',
-        hasPassword: !!Number(u.hasPassword),
-        createdAt: u.createdAt || null,
-      })),
+      total: Number(totalRows[0]?.n || 0),
+      offset,
+      limit,
+      users: await summarizeAdminUsers(rows),
+    })
+  }
+
+  const adminUserDetailMatch = pathname.match(/^\/v1\/admin\/users\/([^/]+)$/)
+  if (adminUserDetailMatch && method === 'GET') {
+    const session = await requireAdmin(req, res)
+    if (!session) return
+    const id = decodeURIComponent(adminUserDetailMatch[1])
+    const users = await query('SELECT * FROM users WHERE id = ? LIMIT 1', [id])
+    if (users.length === 0) return fail(res, 404, 'User not found.', 'not_found')
+    const user = users[0]
+    const statusRows = await query(
+      'SELECT status, COUNT(*) AS n FROM tokens WHERE userId = ? GROUP BY status',
+      [id],
+    )
+    const counts = { total: 0, valid: 0, pending: 0, invalid: 0 }
+    for (const row of statusRows) {
+      const count = Number(row.n || 0)
+      counts.total += count
+      if (row.status === 'VALID') counts.valid = count
+      else if (row.status === 'PENDING') counts.pending = count
+      else if (row.status === 'INVALID') counts.invalid = count
+    }
+    const balanceRows = await query('SELECT * FROM balances WHERE userId = ? LIMIT 1', [id])
+    const githubRows = await query(
+      'SELECT * FROM github_accounts WHERE ownerUserId = ? ORDER BY lastVerifiedAt DESC LIMIT 200',
+      [id],
+    )
+    const txRows = await query('SELECT COUNT(*) AS n FROM transactions WHERE userId = ?', [id])
+    const summary = await summarizeAdminUsers([user])
+    return send(res, 200, {
+      ok: true,
+      user: summary[0],
+      tokens: counts,
+      balance: adminBalanceDto(balanceRows[0]),
+      github: githubRows.map(adminGithubDto),
+      transactionCount: Number(txRows[0]?.n || 0),
+    })
+  }
+
+  const adminUserTokensMatch = pathname.match(/^\/v1\/admin\/users\/([^/]+)\/tokens$/)
+  if (adminUserTokensMatch && method === 'GET') {
+    const session = await requireAdmin(req, res)
+    if (!session) return
+    const id = decodeURIComponent(adminUserTokensMatch[1])
+    const limit = intParam(url.searchParams.get('limit'), 50, 1, 100)
+    const offset = intParam(url.searchParams.get('offset'), 0, 0, Number.MAX_SAFE_INTEGER)
+    const status = clean(url.searchParams.get('status'), 16).toUpperCase()
+    const reveal = ['1', 'true'].includes(String(url.searchParams.get('reveal') || '').toLowerCase())
+    let where = 'WHERE userId = ?'
+    const args = [id]
+    if (['VALID', 'PENDING', 'INVALID'].includes(status)) {
+      where += ' AND status = ?'
+      args.push(status)
+    }
+    const totalRows = await query(`SELECT COUNT(*) AS n FROM tokens ${where}`, args)
+    const rows = await query(
+      `SELECT * FROM tokens ${where} ORDER BY COALESCE(addedAt, createdAt) DESC LIMIT ? OFFSET ?`,
+      [...args, limit, offset],
+    )
+    return send(res, 200, {
+      ok: true,
+      total: Number(totalRows[0]?.n || 0),
+      offset,
+      limit,
+      tokens: rows.map((t) => adminTokenDto(t, reveal)),
+    })
+  }
+
+  const adminUserTransactionsMatch = pathname.match(/^\/v1\/admin\/users\/([^/]+)\/transactions$/)
+  if (adminUserTransactionsMatch && method === 'GET') {
+    const session = await requireAdmin(req, res)
+    if (!session) return
+    const id = decodeURIComponent(adminUserTransactionsMatch[1])
+    const limit = intParam(url.searchParams.get('limit'), 50, 1, 100)
+    const offset = intParam(url.searchParams.get('offset'), 0, 0, Number.MAX_SAFE_INTEGER)
+    const totalRows = await query('SELECT COUNT(*) AS n FROM transactions WHERE userId = ?', [id])
+    const rows = await query(
+      'SELECT * FROM transactions WHERE userId = ? ORDER BY timestamp DESC LIMIT ? OFFSET ?',
+      [id, limit, offset],
+    )
+    return send(res, 200, {
+      ok: true,
+      total: Number(totalRows[0]?.n || 0),
+      offset,
+      limit,
+      transactions: rows.map(adminTransactionDto),
     })
   }
 
@@ -1220,6 +1550,223 @@ async function handleRequest(req, res) {
     return send(res, 200, { ok: true, userId: id })
   }
 
+  const adminUserAdjustMatch = pathname.match(/^\/v1\/admin\/users\/([^/]+)\/balance\/adjust$/)
+  if (adminUserAdjustMatch && method === 'POST') {
+    const session = await requireAdmin(req, res)
+    if (!session) return
+    const id = decodeURIComponent(adminUserAdjustMatch[1])
+    const amount = Number(body.amount)
+    const reason = clean(body.reason, 80)
+    if (!Number.isFinite(amount) || amount === 0) {
+      return fail(res, 400, 'Enter a non-zero amount.', 'invalid_amount')
+    }
+    if (Math.abs(amount) > 100000) {
+      return fail(res, 400, 'Adjustment cannot exceed 100000.', 'invalid_amount')
+    }
+    const users = await query('SELECT id FROM users WHERE id = ? LIMIT 1', [id])
+    if (users.length === 0) return fail(res, 404, 'User not found.', 'not_found')
+    const credit = amount > 0
+    const timestamp = nowIso()
+    const title = `${credit ? 'Admin credit' : 'Admin debit'}${reason ? ` - ${reason}` : ''}`.slice(0, 128)
+    const txId = newId('tx')
+    const txAmount = Math.round(Math.abs(amount) * 100) / 100
+    const txType = credit ? 'TOKEN_VERIFIED' : 'WITHDRAWAL'
+    await execute(
+      `INSERT INTO transactions (id, userId, type, amount, title, timestamp, tokenId, createdAt, updatedAt)
+       VALUES (?, ?, ?, ?, ?, ?, NULL, ?, ?)`,
+      [txId, id, txType, txAmount, title, timestamp, timestamp, timestamp],
+      false,
+    )
+    const balance = await refreshBalance(id)
+    return send(res, 200, {
+      ok: true,
+      transaction: { id: txId, userId: id, type: txType, amount: txAmount, title, tokenId: null, timestamp },
+      balance: adminBalanceDto(balance),
+    })
+  }
+
+  const adminUserRebuildMatch = pathname.match(/^\/v1\/admin\/users\/([^/]+)\/balance\/rebuild$/)
+  if (adminUserRebuildMatch && method === 'POST') {
+    const session = await requireAdmin(req, res)
+    if (!session) return
+    const id = decodeURIComponent(adminUserRebuildMatch[1])
+    const users = await query('SELECT id FROM users WHERE id = ? LIMIT 1', [id])
+    if (users.length === 0) return fail(res, 404, 'User not found.', 'not_found')
+    const balance = await refreshBalance(id)
+    return send(res, 200, { ok: true, balance: adminBalanceDto(balance) })
+  }
+
+  const adminUserBlockMatch = pathname.match(/^\/v1\/admin\/users\/([^/]+)\/block$/)
+  if (adminUserBlockMatch && method === 'POST') {
+    const session = await requireAdmin(req, res)
+    if (!session) return
+    const id = decodeURIComponent(adminUserBlockMatch[1])
+    const blocked = body.blocked !== false
+    if (id === session.user.id) return fail(res, 400, 'You cannot block your own account.', 'self_action')
+    const users = await query('SELECT * FROM users WHERE id = ? LIMIT 1', [id])
+    if (users.length === 0) return fail(res, 404, 'User not found.', 'not_found')
+    const now = nowIso()
+    await execute('UPDATE users SET status = ?, updatedAt = ? WHERE id = ?', [blocked ? 'blocked' : 'active', now, id], false)
+    if (blocked) {
+      await execute('UPDATE sessions SET revokedAt = ? WHERE userId = ? AND revokedAt IS NULL', [now, id], false)
+    }
+    const updated = (await query('SELECT * FROM users WHERE id = ? LIMIT 1', [id]))[0]
+    const summary = await summarizeAdminUsers([updated])
+    return send(res, 200, { ok: true, user: summary[0] })
+  }
+
+  const adminUserDeleteMatch = pathname.match(/^\/v1\/admin\/users\/([^/]+)\/delete$/)
+  if (adminUserDeleteMatch && method === 'POST') {
+    const session = await requireAdmin(req, res)
+    if (!session) return
+    const id = decodeURIComponent(adminUserDeleteMatch[1])
+    const purge = body.purge !== false
+    if (id === session.user.id) {
+      return fail(res, 400, 'You cannot delete your own account from the admin app.', 'self_action')
+    }
+    const users = await query('SELECT id FROM users WHERE id = ? LIMIT 1', [id])
+    if (users.length === 0) return fail(res, 404, 'User not found.', 'not_found')
+    if (purge) {
+      const tokens = await query('SELECT * FROM tokens WHERE userId = ?', [id])
+      for (const token of tokens) {
+        await suspendPoolForToken(token, 'user deleted')
+      }
+      await execute('DELETE FROM transactions WHERE userId = ?', [id], false)
+      await execute('DELETE FROM tokens WHERE userId = ?', [id], false)
+      await execute('DELETE FROM balances WHERE userId = ?', [id], false)
+      await execute('DELETE FROM github_accounts WHERE ownerUserId = ?', [id], false)
+      await execute('DELETE FROM withdrawals WHERE userId = ?', [id], false)
+    }
+    await execute('DELETE FROM sessions WHERE userId = ?', [id], false)
+    await execute('DELETE FROM users WHERE id = ?', [id], false)
+    return send(res, 200, { ok: true, deleted: id, purged: purge })
+  }
+
+  if (pathname === '/v1/admin/pending-tokens' && method === 'GET') {
+    const session = await requireAdmin(req, res)
+    if (!session) return
+    const totalRows = await query("SELECT COUNT(*) AS n FROM tokens WHERE status = 'PENDING'")
+    const rows = await query(
+      `SELECT * FROM tokens WHERE status = 'PENDING'
+       ORDER BY COALESCE(verifyAfter, addedAt, createdAt) ASC LIMIT 100`,
+    )
+    const userIds = [...new Set(rows.map((row) => row.userId).filter(Boolean))]
+    const accounts = new Map()
+    if (userIds.length > 0) {
+      const placeholders = userIds.map(() => '?').join(',')
+      const userRows = await query(`SELECT id, email, name FROM users WHERE id IN (${placeholders})`, userIds)
+      for (const user of userRows) accounts.set(user.id, user)
+    }
+    const now = Date.now()
+    return send(res, 200, {
+      ok: true,
+      total: Number(totalRows[0]?.n || 0),
+      tokens: rows.map((token) => {
+        const deadline = Date.parse(token.verifyAfter || token.addedAt || '')
+        const account = accounts.get(token.userId)
+        return {
+          ...adminTokenDto(token),
+          userEmail: account?.email || '',
+          userName: account?.name || '',
+          overdue: Number.isFinite(deadline) && deadline <= now,
+          dueInMs: Number.isFinite(deadline) ? deadline - now : null,
+        }
+      }),
+    })
+  }
+
+  if (pathname === '/v1/admin/config' && method === 'GET') {
+    const session = await requireAdmin(req, res)
+    if (!session) return
+    const rows = await query('SELECT * FROM app_config ORDER BY key')
+    const documents = rows.map(adminConfigDocument)
+    return send(res, 200, {
+      ok: true,
+      documents,
+      global: documents.find((doc) => doc.key === 'tokens') || null,
+    })
+  }
+
+  if (pathname === '/v1/admin/config' && method === 'POST') {
+    const session = await requireAdmin(req, res)
+    if (!session) return
+    const key = clean(body.key, 32) || 'tokens'
+    const source = body.config && typeof body.config === 'object' ? body.config : {}
+    const allowed = {
+      tokens: ['dailyTokenTarget', 'rewardPerToken', 'locked', 'message', 'reason'],
+      add_token: ['locked', 'message', 'reason'],
+      app_update: ['locked', 'message', 'reason', 'minSupportedVersionCode', 'latestVersionCode', 'updateUrl'],
+    }[key]
+    if (!allowed) return fail(res, 400, `Unknown config key: ${key}.`, 'invalid_config')
+    const unknown = Object.keys(source).find((field) => !allowed.includes(field))
+    if (unknown) return fail(res, 400, `"${unknown}" is not a field of the ${key} config.`, 'invalid_config')
+    const existing = (await query('SELECT * FROM app_config WHERE key = ? LIMIT 1', [key]))[0]
+    const values = {
+      dailyTokenTarget: existing?.dailyTokenTarget ?? null,
+      rewardPerToken: existing?.rewardPerToken ?? null,
+      locked: existing ? Number(existing.locked || 0) : 0,
+      message: existing?.message ?? null,
+      reason: existing?.reason ?? null,
+      minSupportedVersionCode: existing?.minSupportedVersionCode ?? null,
+      latestVersionCode: existing?.latestVersionCode ?? null,
+      updateUrl: existing?.updateUrl ?? null,
+    }
+    if (source.dailyTokenTarget !== undefined && source.dailyTokenTarget !== null && source.dailyTokenTarget !== '') {
+      const target = Number(source.dailyTokenTarget)
+      if (!Number.isInteger(target) || target < 1 || target > 1000) {
+        return fail(res, 400, 'Daily target must be 1-1000.', 'invalid_config')
+      }
+      values.dailyTokenTarget = target
+    }
+    if (source.rewardPerToken !== undefined && source.rewardPerToken !== null && source.rewardPerToken !== '') {
+      const reward = Number(source.rewardPerToken)
+      if (!Number.isFinite(reward) || reward < 0.5 || reward > 1000) {
+        return fail(res, 400, 'Reward must be 0.5-1000.', 'invalid_config')
+      }
+      values.rewardPerToken = Math.round(reward * 100) / 100
+    }
+    if (source.locked !== undefined) values.locked = source.locked ? 1 : 0
+    if (source.message !== undefined) values.message = clean(source.message, 512) || null
+    if (source.reason !== undefined) values.reason = clean(source.reason, 256) || null
+    if (source.updateUrl !== undefined) values.updateUrl = clean(source.updateUrl, 512) || null
+    for (const field of ['minSupportedVersionCode', 'latestVersionCode']) {
+      if (source[field] !== undefined && source[field] !== null && source[field] !== '') {
+        const value = Number(source[field])
+        if (!Number.isInteger(value) || value < 0) {
+          return fail(res, 400, `${field} must be a non-negative integer.`, 'invalid_config')
+        }
+        values[field] = value
+      }
+    }
+    const now = nowIso()
+    const id = existing?.id || `config_${key}`
+    await execute(
+      `INSERT INTO app_config
+         (id, key, dailyTokenTarget, rewardPerToken, locked, message, reason,
+          minSupportedVersionCode, latestVersionCode, updateUrl, createdAt, updatedAt)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+       ON CONFLICT(id) DO UPDATE SET
+         key = excluded.key,
+         dailyTokenTarget = excluded.dailyTokenTarget,
+         rewardPerToken = excluded.rewardPerToken,
+         locked = excluded.locked,
+         message = excluded.message,
+         reason = excluded.reason,
+         minSupportedVersionCode = excluded.minSupportedVersionCode,
+         latestVersionCode = excluded.latestVersionCode,
+         updateUrl = excluded.updateUrl,
+         updatedAt = excluded.updatedAt`,
+      [
+        id, key, values.dailyTokenTarget, values.rewardPerToken, values.locked, values.message,
+        values.reason, values.minSupportedVersionCode, values.latestVersionCode, values.updateUrl,
+        existing?.createdAt || now, now,
+      ],
+      false,
+    )
+    const row = (await query('SELECT * FROM app_config WHERE id = ? LIMIT 1', [id]))[0]
+    return send(res, 200, { ok: true, document: adminConfigDocument(row) })
+  }
+
   if (pathname === '/v1/admin/tokens' && method === 'GET') {
     const session = await requireAdmin(req, res)
     if (!session) return
@@ -1231,6 +1778,17 @@ async function handleRequest(req, res) {
     return send(res, 200, { ok: true, tokens: rows.map((t) => tokenDto(t, reveal)) })
   }
 
+  const adminTokenGetMatch = pathname.match(/^\/v1\/admin\/tokens\/([^/]+)$/)
+  if (adminTokenGetMatch && method === 'GET') {
+    const session = await requireAdmin(req, res)
+    if (!session) return
+    const id = decodeURIComponent(adminTokenGetMatch[1])
+    const rows = await query('SELECT * FROM tokens WHERE id = ? LIMIT 1', [id])
+    if (rows.length === 0) return fail(res, 404, 'Token not found.', 'not_found')
+    const reveal = ['1', 'true'].includes(String(url.searchParams.get('reveal') || '').toLowerCase())
+    return send(res, 200, { ok: true, token: adminTokenDto(rows[0], reveal) })
+  }
+
   const adminTokenMatch = pathname.match(/^\/v1\/admin\/tokens\/([^/]+)\/(approve|reject)$/)
   if (adminTokenMatch && method === 'POST') {
     const session = await requireAdmin(req, res)
@@ -1238,18 +1796,38 @@ async function handleRequest(req, res) {
     const id = decodeURIComponent(adminTokenMatch[1])
     const action = adminTokenMatch[2]
     const rows = await query('SELECT * FROM tokens WHERE id = ? LIMIT 1', [id])
-    if (rows.length === 0) return fail(res, 404, 'Token not found.')
+    if (rows.length === 0) return fail(res, 404, 'Token not found.', 'not_found')
     const token = rows[0]
     if (action === 'approve') {
       if (token.status === 'INVALID') return fail(res, 400, 'Rejected tokens cannot be approved.')
-      const reward = body.reward === undefined || body.reward === null || body.reward === ''
-        ? null : numOf(body.reward, DEFAULT_REWARD)
+      let reward = null
+      if (body.reward !== undefined && body.reward !== null && body.reward !== '') {
+        reward = Number(body.reward)
+        if (!Number.isFinite(reward) || reward < 0.5 || reward > 1000) {
+          return fail(res, 400, 'Reward must be between 0.5 and 1000.', 'invalid_reward')
+        }
+        reward = Math.round(reward * 100) / 100
+      }
       const out = await approveTokenRow(token, { reward, reason: 'Admin approval' })
       return send(res, 200, { ok: true, token: tokenDto(out.token), balance: balanceDto(await refreshBalance(token.userId)) })
     }
     const reason = clean(body.reason, 256) || 'Rejected by an administrator.'
     const out = await rejectTokenRow(token, reason, { reverseCredits: token.status === 'VALID' })
     return send(res, 200, { ok: true, token: tokenDto(out), balance: balanceDto(await refreshBalance(token.userId)) })
+  }
+
+  if (adminTokenGetMatch && method === 'DELETE') {
+    const session = await requireAdmin(req, res)
+    if (!session) return
+    const id = decodeURIComponent(adminTokenGetMatch[1])
+    const rows = await query('SELECT * FROM tokens WHERE id = ? LIMIT 1', [id])
+    if (rows.length === 0) return fail(res, 404, 'Token not found.', 'not_found')
+    const token = rows[0]
+    await execute("DELETE FROM transactions WHERE tokenId = ? AND type = 'TOKEN_VERIFIED'", [id], false)
+    await suspendPoolForToken(token, 'token deleted')
+    await execute('DELETE FROM tokens WHERE id = ?', [id], false)
+    const balance = await refreshBalance(token.userId)
+    return send(res, 200, { ok: true, deleted: id, balance: balanceDto(balance) })
   }
 
   const adminWithdrawMatch = pathname.match(/^\/v1\/admin\/withdrawals\/([^/]+)\/(paid|reject)$/)

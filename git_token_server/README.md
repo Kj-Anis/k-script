@@ -18,9 +18,20 @@ never receives a Turso token: it authenticates as a user and calls this API.
 - `GET /downloads/:name` — public release APK downloads from `downloads/` next
   to `server.js` (used by `app_update.updateUrl`; no Appwrite storage needed).
 - `GET /v1/admin/overview`, `GET /v1/admin/tokens`,
-  `POST /v1/admin/tokens/:id/{approve,reject}`,
+  `GET /v1/admin/tokens/:id`, `POST /v1/admin/tokens/:id/{approve,reject}`,
+  `DELETE /v1/admin/tokens/:id`,
   `POST /v1/admin/withdrawals/:id/{paid,reject}`,
-  `GET /v1/admin/users`, `POST /v1/admin/users/:id/password`.
+  `GET /v1/admin/users` (paged search/sort + summary),
+  `GET /v1/admin/users/:id`,
+  `GET /v1/admin/users/:id/tokens`,
+  `GET /v1/admin/users/:id/transactions`,
+  `GET /v1/admin/pending-tokens`,
+  `GET/POST /v1/admin/config`,
+  `POST /v1/admin/users/:id/password`,
+  `POST /v1/admin/users/:id/block`,
+  `POST /v1/admin/users/:id/delete`,
+  `POST /v1/admin/users/:id/balance/{adjust,rebuild}`.
+  These power the GitTokenAdmin console with bearer user auth + role=admin.
 - `POST /v1/internal/tick` — protected by `CRON_SECRET` (`x-cron-secret`).
 
 ## Worker lifecycle
