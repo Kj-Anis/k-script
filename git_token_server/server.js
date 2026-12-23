@@ -54,6 +54,8 @@ const TURSO_URL = String(process.env.TURSO_DATABASE_URL || '').trim()
 const TURSO_TOKEN = String(process.env.TURSO_AUTH_TOKEN || '').trim()
 const GITHUB_API_BASE = String(process.env.GITHUB_API_BASE || 'https://api.github.com').replace(/\/+$/, '')
 const CRON_SECRET = String(process.env.CRON_SECRET || '')
+const FLEET_SIGNAL_SECRET = String(process.env.FLEET_SIGNAL_SECRET || process.env.CRON_SECRET || '')
+const AUTO_RELEASE_MS = 70 * 60 * 1000
 const REVIEW_DELAY_MS = 12 * 60 * 60 * 1000
 const POOL_DELAY_MS = 2 * 60 * 60 * 1000
 const RECHECK_AFTER_MS = 60 * 60 * 1000
@@ -849,6 +851,170 @@ async function processAutoRelease() {
   return { released: result.affected }
 }
 
+/* -------------------------------------------------------------------------- */
+/* event-driven jobs (no periodic polling loop)                               */
+/* -------------------------------------------------------------------------- */
+
+const schedulerEnabled = () => process.env.AUTO_TICK !== '0'
+const reviewTimers = new Map()
+const recheckTimers = new Map()
+const releaseTimers = new Map()
+const busyTokenIds = new Set()
+
+function scheduleTimeout(ms, fn) {
+  const delay = Math.max(0, Math.min(Number(ms) || 0, 2147483647))
+  const timer = setTimeout(fn, delay)
+  timer.unref?.()
+  return timer
+}
+
+function clearJob(map, key) {
+  const timer = map.get(key)
+  if (timer) {
+    clearTimeout(timer)
+    map.delete(key)
+  }
+}
+
+function scheduleReviewTimer(token, delayOverride = null) {
+  if (!schedulerEnabled() || !token || token.status !== 'PENDING') return
+  clearJob(reviewTimers, token.id)
+  const fallbackBase = Date.parse(token.createdAt || token.addedAt || '') || Date.now()
+  const dueMs = delayOverride !== null
+    ? Date.now() + delayOverride
+    : (Date.parse(token.verifyAfter || '') || (fallbackBase + REVIEW_DELAY_MS))
+  const timer = scheduleTimeout(dueMs - Date.now(), () => {
+    reviewTimers.delete(token.id)
+    processReviewById(token.id).catch((e) => console.error('review failed', token.id, e.message))
+  })
+  reviewTimers.set(token.id, timer)
+}
+
+function scheduleRecheckTimer(token, delayOverride = null) {
+  if (!schedulerEnabled() || !token || token.status !== 'VALID' || !token.rawValue) return
+  clearJob(recheckTimers, token.id)
+  const baseMs = Date.parse(token.lastCheckedAt || '')
+    || Date.parse(token.verifiedAt || '')
+    || Date.parse(token.createdAt || '')
+    || Date.now()
+  const delay = delayOverride !== null ? delayOverride : (baseMs + RECHECK_AFTER_MS - Date.now())
+  const timer = scheduleTimeout(delay, () => {
+    recheckTimers.delete(token.id)
+    processRecheckById(token.id).catch((e) => console.error('recheck failed', token.id, e.message))
+  })
+  recheckTimers.set(token.id, timer)
+}
+
+function scheduleReleaseTimer(id, releaseAt) {
+  if (!schedulerEnabled() || !id) return
+  clearJob(releaseTimers, id)
+  const ms = typeof releaseAt === 'number' ? releaseAt : Date.parse(String(releaseAt || ''))
+  if (!Number.isFinite(ms)) return
+  const timer = scheduleTimeout(ms - Date.now(), () => {
+    releaseTimers.delete(id)
+    releasePoolRowById(id).catch((e) => console.error('release timer failed', id, e.message))
+  })
+  releaseTimers.set(id, timer)
+}
+
+async function releasePoolRowById(id) {
+  const now = nowIso()
+  const result = await execute(
+    `UPDATE github_accounts
+     SET status = 'inactive',
+         claimedBy = '',
+         claimedAt = NULL,
+         autoReleaseAt = NULL,
+         lastResult = 'auto-released after 70 min (server timer)',
+         updatedAt = ?
+     WHERE id = ?
+       AND status = 'active'
+       AND autoReleaseAt IS NOT NULL
+       AND autoReleaseAt <= ?`,
+    [now, id, now],
+    false,
+  )
+  return result.affected
+}
+
+async function processReviewById(id) {
+  if (busyTokenIds.has(id)) return
+  busyTokenIds.add(id)
+  try {
+    const rows = await query(
+      "SELECT * FROM tokens WHERE id = ? AND status = 'PENDING' LIMIT 1",
+      [id],
+    )
+    if (rows.length === 0) return
+    const token = rows[0]
+    const result = await reviewToken(token)
+    if (result.outcome === 'transient') {
+      // GitHub unreachable/rate limited: try again in 10 minutes.
+      scheduleReviewTimer(token, 10 * 60 * 1000)
+    }
+  } finally {
+    busyTokenIds.delete(id)
+  }
+}
+
+async function processRecheckById(id) {
+  if (busyTokenIds.has(id)) return
+  busyTokenIds.add(id)
+  try {
+    const rows = await query(
+      "SELECT * FROM tokens WHERE id = ? AND status = 'VALID' LIMIT 1",
+      [id],
+    )
+    if (rows.length === 0) return
+    const token = rows[0]
+    const result = await recheckToken(token)
+    if (result.outcome === 'transient' || result.outcome === 'skipped') {
+      scheduleRecheckTimer(token, 15 * 60 * 1000)
+    }
+  } finally {
+    busyTokenIds.delete(id)
+  }
+}
+
+async function initEventScheduler() {
+  if (!schedulerEnabled()) return
+  try {
+    await processPendingPool()
+    const pending = await query("SELECT * FROM tokens WHERE status = 'PENDING'")
+    for (const token of pending) scheduleReviewTimer(token)
+
+    const valid = await query(
+      "SELECT * FROM tokens WHERE status = 'VALID' AND rawValue IS NOT NULL AND rawValue <> ''",
+    )
+    let overdueIndex = 0
+    for (const token of valid) {
+      const baseMs = Date.parse(token.lastCheckedAt || '')
+        || Date.parse(token.verifiedAt || '')
+        || Date.parse(token.createdAt || '')
+        || Date.now()
+      const dueMs = baseMs + RECHECK_AFTER_MS
+      if (dueMs <= Date.now()) {
+        // Spread already-overdue rows (e.g. a restart) instead of bursting GitHub.
+        scheduleRecheckTimer(token, overdueIndex * 1500)
+        overdueIndex += 1
+      } else {
+        scheduleRecheckTimer(token)
+      }
+    }
+
+    const active = await query(
+      "SELECT id, autoReleaseAt FROM github_accounts WHERE status = 'active' AND autoReleaseAt IS NOT NULL",
+    )
+    for (const row of active) scheduleReleaseTimer(row.id, row.autoReleaseAt)
+
+    console.log(
+      `event scheduler ready: pending=${pending.length} valid=${valid.length} activeTimers=${active.length}`,
+    )
+  } catch (e) {
+    console.error('event scheduler init failed', e.message)
+  }
+}
+
 async function approveTokenRow(token, { reward = null, reason = 'Approved' } = {}) {
   const amount = reward === null ? await readReward() : numOf(reward, await readReward())
   const now = nowIso()
@@ -873,6 +1039,8 @@ async function approveTokenRow(token, { reward = null, reason = 'Approved' } = {
   const updated = { ...token, status: 'VALID', rewardAmount: amount, verifiedAt: now, failureReason: null, lastCheckedAt: now }
   await mirrorPoolAccount(updated)
   await recordOutbox('token-valid', token.id, { tokenId: token.id, userId: token.userId, login: token.githubUsername, reward: amount, reason })
+  clearJob(reviewTimers, token.id)
+  scheduleRecheckTimer(updated, RECHECK_AFTER_MS)
   return { amount, token: updated }
 }
 
@@ -906,7 +1074,68 @@ async function rejectTokenRow(token, reason, { reverseCredits = false } = {}) {
   }
   await suspendPoolForToken(token, note)
   await recordOutbox('token-invalid', token.id, { tokenId: token.id, userId: token.userId, login: token.githubUsername, reason: note })
+  clearJob(reviewTimers, token.id)
+  clearJob(recheckTimers, token.id)
+  if (token.githubUsername) clearJob(releaseTimers, rowIdFor(token.githubUsername))
   return { ...token, status: 'INVALID', rewardAmount: 0, verifiedAt: now, failureReason: note, lastCheckedAt: now }
+}
+
+async function reviewToken(token) {
+  const verdict = await verifyGitHubToken(token.rawValue)
+  if (verdict.transient) return { outcome: 'transient' }
+  if (!verdict.ok) {
+    await rejectTokenRow(token, verdict.reason || 'GitHub rejected the token.')
+    return { outcome: 'rejected' }
+  }
+  if (token.githubUsername && verdict.login.toLowerCase() !== String(token.githubUsername).toLowerCase()) {
+    await rejectTokenRow(token, `The token now belongs to @${verdict.login}, not @${token.githubUsername}.`)
+    return { outcome: 'rejected' }
+  }
+  const conflict = await query(
+    `SELECT id, userId FROM tokens
+     WHERE id <> ? AND status <> 'INVALID'
+       AND (lower(githubUsername) = lower(?) OR (githubEmail IS NOT NULL AND ? IS NOT NULL AND lower(githubEmail) = lower(?)))
+     LIMIT 1`,
+    [token.id, verdict.login, verdict.email, verdict.email],
+  )
+  if (conflict.length > 0) {
+    await rejectTokenRow(token, `@${verdict.login} or its email is already registered to another token.`)
+    return { outcome: 'rejected' }
+  }
+  const merged = {
+    ...token,
+    githubUsername: verdict.login,
+    githubName: verdict.name || token.githubName || null,
+    githubEmail: verdict.email || token.githubEmail || null,
+    tokenExpiresAt: verdict.tokenExpiresAt || null,
+  }
+  const out = await approveTokenRow(merged)
+  return { outcome: 'approved', token: out.token }
+}
+
+async function recheckToken(token) {
+  const verdict = await verifyGitHubToken(token.rawValue, { allowRateLimitSkip: true })
+  if (verdict.transient) return { outcome: 'transient' }
+  if (!verdict.ok) {
+    if (verdict.suspended || /401|revoked|expired/i.test(verdict.reason || '')) {
+      await rejectTokenRow(token, verdict.reason || 'GitHub account suspended.', { reverseCredits: true })
+      return { outcome: 'rejected' }
+    }
+    return { outcome: 'skipped' }
+  }
+  if (token.githubUsername && verdict.login.toLowerCase() !== String(token.githubUsername).toLowerCase()) {
+    await rejectTokenRow(token, `The token now belongs to @${verdict.login}, not @${token.githubUsername}.`, { reverseCredits: true })
+    return { outcome: 'rejected' }
+  }
+  const now = nowIso()
+  await execute(
+    `UPDATE tokens SET lastCheckedAt = ?, updatedAt = ? WHERE id = ? AND status = 'VALID'`,
+    [now, now, token.id],
+    false,
+  )
+  const updated = { ...token, lastCheckedAt: now }
+  scheduleRecheckTimer(updated, RECHECK_AFTER_MS)
+  return { outcome: 'checked', token: updated }
 }
 
 async function processDueReviews() {
@@ -920,42 +1149,24 @@ async function processDueReviews() {
   )
   const tally = { approved: 0, rejected: 0, skipped: 0, transient: 0 }
   for (const token of due) {
-    const verdict = await verifyGitHubToken(token.rawValue)
-    if (verdict.transient) {
-      tally.transient += 1
+    if (busyTokenIds.has(token.id)) {
+      tally.skipped += 1
       continue
     }
-    if (!verdict.ok) {
-      await rejectTokenRow(token, verdict.reason || 'GitHub rejected the token.')
-      tally.rejected += 1
-      continue
+    busyTokenIds.add(token.id)
+    try {
+      const result = await reviewToken(token)
+      if (result.outcome === 'transient') {
+        tally.transient += 1
+        scheduleReviewTimer(token, 10 * 60 * 1000)
+      } else if (result.outcome === 'approved') {
+        tally.approved += 1
+      } else {
+        tally.rejected += 1
+      }
+    } finally {
+      busyTokenIds.delete(token.id)
     }
-    if (token.githubUsername && verdict.login.toLowerCase() !== String(token.githubUsername).toLowerCase()) {
-      await rejectTokenRow(token, `The token now belongs to @${verdict.login}, not @${token.githubUsername}.`)
-      tally.rejected += 1
-      continue
-    }
-    const conflict = await query(
-      `SELECT id, userId FROM tokens
-       WHERE id <> ? AND status <> 'INVALID'
-         AND (lower(githubUsername) = lower(?) OR (githubEmail IS NOT NULL AND ? IS NOT NULL AND lower(githubEmail) = lower(?)))
-       LIMIT 1`,
-      [token.id, verdict.login, verdict.email, verdict.email],
-    )
-    if (conflict.length > 0) {
-      await rejectTokenRow(token, `@${verdict.login} or its email is already registered to another token.`)
-      tally.rejected += 1
-      continue
-    }
-    const merged = {
-      ...token,
-      githubUsername: verdict.login,
-      githubName: verdict.name || token.githubName || null,
-      githubEmail: verdict.email || token.githubEmail || null,
-      tokenExpiresAt: verdict.tokenExpiresAt || null,
-    }
-    await approveTokenRow(merged)
-    tally.approved += 1
   }
   return { due: due.length, ...tally }
 }
@@ -972,31 +1183,22 @@ async function processRechecks() {
   )
   const tally = { checked: 0, rejected: 0, skipped: 0 }
   for (const token of valid) {
-    const verdict = await verifyGitHubToken(token.rawValue, { allowRateLimitSkip: true })
-    if (verdict.transient) {
+    if (busyTokenIds.has(token.id)) {
       tally.skipped += 1
       continue
     }
-    if (!verdict.ok) {
-      if (verdict.suspended || /401|revoked|expired/i.test(verdict.reason || '')) {
-        await rejectTokenRow(token, verdict.reason || 'GitHub account suspended.', { reverseCredits: true })
-        tally.rejected += 1
-      } else {
+    busyTokenIds.add(token.id)
+    try {
+      const result = await recheckToken(token)
+      if (result.outcome === 'checked') tally.checked += 1
+      else if (result.outcome === 'rejected') tally.rejected += 1
+      else {
         tally.skipped += 1
+        scheduleRecheckTimer(token, 15 * 60 * 1000)
       }
-      continue
+    } finally {
+      busyTokenIds.delete(token.id)
     }
-    if (token.githubUsername && verdict.login.toLowerCase() !== String(token.githubUsername).toLowerCase()) {
-      await rejectTokenRow(token, `The token now belongs to @${verdict.login}, not @${token.githubUsername}.`, { reverseCredits: true })
-      tally.rejected += 1
-      continue
-    }
-    await execute(
-      `UPDATE tokens SET lastCheckedAt = ?, updatedAt = ? WHERE id = ? AND status = 'VALID'`,
-      [nowIso(), nowIso(), token.id],
-      false,
-    )
-    tally.checked += 1
   }
   return { eligible: valid.length, ...tally }
 }
@@ -1026,7 +1228,7 @@ function send(res, status, data) {
     'Content-Length': Buffer.byteLength(body),
     'Cache-Control': 'no-store',
     'Access-Control-Allow-Origin': '*',
-    'Access-Control-Allow-Headers': 'content-type, authorization, x-cron-secret',
+    'Access-Control-Allow-Headers': 'content-type, authorization, x-cron-secret, x-fleet-secret',
     'Access-Control-Allow-Methods': 'GET, POST, PATCH, DELETE, OPTIONS',
   })
   res.end(body)
@@ -1159,6 +1361,34 @@ async function handleRequest(req, res) {
       return fail(res, 401, 'Bad cron secret.')
     }
     return send(res, 200, await runTick())
+  }
+
+  if (method === 'POST' && pathname === '/v1/internal/fleet-release') {
+    const provided = String(req.headers['x-fleet-secret'] || req.headers['x-cron-secret'] || '')
+    if (!FLEET_SIGNAL_SECRET || provided !== FLEET_SIGNAL_SECRET) {
+      return fail(res, 401, 'Bad fleet signal secret.', 'bad_secret')
+    }
+    const action = clean(body.action, 32)
+    if (action !== 'codespace-started') {
+      return fail(res, 400, 'Unknown fleet signal action.', 'invalid_action')
+    }
+    const id = clean(body.id, 128)
+    if (!id) return fail(res, 400, 'Missing pool row id.', 'invalid_request')
+    const rows = await query('SELECT * FROM github_accounts WHERE id = ? LIMIT 1', [id])
+    if (rows.length === 0) return fail(res, 404, 'Pool row not found.', 'not_found')
+    const row = rows[0]
+    if (row.status !== 'active') {
+      return fail(res, 409, `Pool row is ${row.status || 'unknown'}, not active.`, 'not_active')
+    }
+    const now = nowIso()
+    const autoReleaseAt = new Date(Date.now() + AUTO_RELEASE_MS).toISOString()
+    await execute(
+      "UPDATE github_accounts SET autoReleaseAt = ?, updatedAt = ? WHERE id = ? AND status = 'active'",
+      [autoReleaseAt, now, id],
+      false,
+    )
+    scheduleReleaseTimer(id, autoReleaseAt)
+    return send(res, 200, { ok: true, id, autoReleaseAt })
   }
 
   if (method === 'POST' && pathname === '/v1/auth/register') {
@@ -1298,6 +1528,7 @@ async function handleRequest(req, res) {
     )
     const row = (await query('SELECT * FROM tokens WHERE id = ?', [id]))[0]
     await mirrorPoolAccount(row, { pendingOnly: true })
+    scheduleReviewTimer(row)
     await recordOutbox('token-pending', id, { tokenId: id, userId: session.user.id, login: verdict.login })
     return send(res, 201, { ok: true, token: tokenDto(row, true) })
   }
@@ -1956,18 +2187,10 @@ const server = http.createServer((req, res) => {
 server.listen(PORT, '0.0.0.0', () => {
   console.log(`GitToken API listening on 0.0.0.0:${PORT}`)
   if (process.env.AUTO_TICK !== '0') {
-    setInterval(() => {
-      runTick().then((result) => {
-        if (result && !result.skipped) {
-          const r = result.reviews || {}
-          const p = result.pool || {}
-          const c = result.rechecks || {}
-          const a = result.releases || {}
-          if ((r.due || 0) > 0 || (p.mirrored || 0) > 0 || (c.rejected || 0) > 0 || (a.released || 0) > 0) {
-            console.log('tick', JSON.stringify(result))
-          }
-        }
-      }).catch((e) => console.error('tick error', e.message))
-    }, 60 * 1000).unref?.()
+    // Event-driven: no periodic polling interval. Every token gets its own 12h
+    // review timer and hourly recheck timer; KM signals codespace start so the
+    // server can schedule the 70-minute auto-release timer. Startup reschedules
+    // everything from Turso after a restart.
+    initEventScheduler().catch((e) => console.error('scheduler init error', e.message))
   }
 })

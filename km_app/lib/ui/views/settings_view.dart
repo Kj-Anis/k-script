@@ -45,6 +45,8 @@ class _SettingsViewState extends State<SettingsView> {
     'caBundle',
     'machineName',
     'fleetStaleHours',
+    'apiUrl',
+    'signalSecret',
     'repo',
     'codespaceName',
     'machine',
@@ -91,6 +93,8 @@ class _SettingsViewState extends State<SettingsView> {
       'caBundle': _initial.caBundle ?? '',
       'machineName': _initial.machineName,
       'fleetStaleHours': '${_initial.fleetStaleHours}',
+      'apiUrl': _initial.apiUrl,
+      'signalSecret': _initial.signalSecret,
       'repo': config.repo,
       'codespaceName': config.codespaceName ?? '',
       'machine': config.machine ?? '',
@@ -204,6 +208,8 @@ class _SettingsViewState extends State<SettingsView> {
         machineName: _text('machineName'),
         fleetStaleHours: _int('fleetStaleHours', 4).clamp(1, 72),
         liveUpdates: _live,
+        apiUrl: _text('apiUrl'),
+        signalSecret: _text('signalSecret'),
         config: config,
       ),
     );
@@ -250,6 +256,8 @@ class _SettingsViewState extends State<SettingsView> {
     final config = app.settings.config;
     _fields['machineName']!.text = app.settings.machineName;
     _fields['fleetStaleHours']!.text = '${app.settings.fleetStaleHours}';
+    _fields['apiUrl']!.text = app.settings.apiUrl;
+    _fields['signalSecret']!.text = app.settings.signalSecret;
     _fields['repo']!.text = config.repo;
     _fields['codespaceName']!.text = config.codespaceName ?? '';
     _fields['machine']!.text = config.machine ?? '';
@@ -490,6 +498,22 @@ class _SettingsViewState extends State<SettingsView> {
                     'Fetch.',
                   ),
                 ),
+                const SizedBox(height: 12),
+                _row([
+                  _field(
+                    'apiUrl',
+                    'Signal API URL',
+                    hint: 'https://gittoken-api.wispbyte.app',
+                    helper: 'Node server notified when a codespace starts',
+                  ),
+                  _field(
+                    'signalSecret',
+                    'Fleet signal secret',
+                    hint: 'x-fleet-secret value',
+                    helper: 'Must match FLEET_SIGNAL_SECRET on the server',
+                    obscure: true,
+                  ),
+                ]),
               ],
             ),
           ),

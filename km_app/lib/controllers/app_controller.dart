@@ -4,6 +4,7 @@
 library;
 
 import 'dart:async';
+import 'dart:convert';
 import 'dart:io';
 
 import 'package:flutter/foundation.dart';
@@ -363,6 +364,44 @@ class AppController extends ChangeNotifier {
       return;
     }
     final target = claim.connection ?? settings.turso;
+    // Prefer the event signal to the Node/server server so it can schedule its
+    // 70-minute release timer without polling. Fall back to writing
+    // autoReleaseAt straight into Turso when the signal is unavailable.
+    final apiUrl = settings.apiUrl.trim().replaceAll(RegExp(r'/+$'), '');
+    final secret = settings.signalSecret.trim();
+    if (apiUrl.isNotEmpty && secret.isNotEmpty) {
+      final client = HttpClient()..connectionTimeout = const Duration(seconds: 10);
+      try {
+        final request = await client.postUrl(
+          Uri.parse('$apiUrl/v1/internal/fleet-release'),
+        );
+        request.headers.set('content-type', 'application/json');
+        request.headers.set('x-fleet-secret', secret);
+        request.add(utf8.encode(jsonEncode({
+          'action': 'codespace-started',
+          'id': claim.id,
+        })));
+        final response = await request.close().timeout(const Duration(seconds: 15));
+        final body = await response.transform(utf8.decoder).join();
+        if (response.statusCode == 200) {
+          logs.info(
+            'fleet: server auto-release timer for ${claim.key} set to '
+            'now + 70 min (signal).',
+          );
+          return;
+        }
+        logs.warning(
+          'fleet: release signal for ${claim.key} returned HTTP '
+          '${response.statusCode}: ${body.trim()}',
+        );
+      } on Object catch (error) {
+        logs.warning(
+          'fleet: release signal for ${claim.key} failed: $error',
+        );
+      } finally {
+        client.close(force: true);
+      }
+    }
     try {
       final ok = await tursoSource.scheduleAutoRelease(target, claim);
       if (ok) {

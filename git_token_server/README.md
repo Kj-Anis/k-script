@@ -61,15 +61,27 @@ Every minute (unless `AUTO_TICK=0`):
    detail also run a targeted safety-net sync on read. The Android client polls
    every 15 seconds while signed in, so the rejected status appears directly in
    the app.
-5. **70-minute auto-release:** When KM enters a codespace, it sets
-   `github_accounts.autoReleaseAt = server now + 70 minutes` for that active
-   row. The 60-second tick (and KM's own pre-scan sweep) returns expired active
-   rows to `inactive`, clears the claim fields and records
-   `auto-released after 70 min (server timer)`.
+5. **70-minute auto-release:** When KM enters a codespace, it calls
+   `POST /v1/internal/fleet-release` (`action=codespace-started`, header
+   `x-fleet-secret`) so the server sets `autoReleaseAt = server now + 70 minutes`
+   and schedules a one-shot release timer. If the signal is unavailable KM
+   falls back to writing `autoReleaseAt` directly into Turso. Active rows with
+   `autoReleaseAt` are also rescheduled on server startup and swept by the
+   manual tick / KM pre-scan. Released rows become `inactive` with claim fields
+   cleared and `lastResult = 'auto-released after 70 min (server timer)'`.
 
-There is no 10-second Node auto loop. The 60-second tick remains for the 12h
-review, hourly GitHub recheck and 70-minute auto-release; set `AUTO_TICK=0` to
-disable it and call `POST /v1/internal/tick` externally instead.
+There is **no periodic 60-second or 10-second polling loop**. `AUTO_TICK=1`
+starts an event-driven scheduler after server boot:
+
+- each `PENDING` token gets a one-shot 12-hour review timer (new submissions are
+  scheduled immediately; startup re-schedules existing pending tokens)
+- each `VALID` token gets an hourly recheck timer (overdue legacy rows are
+  staggered by 1.5s at startup)
+- active fleet rows with `autoReleaseAt` get one-shot release timers
+- KM's `codespace-started` signal schedules the 70-minute release timer
+
+Set `AUTO_TICK=0` to disable all automatic timers; `POST /v1/internal/tick`
+still runs the review/recheck/pool/auto-release batch manually.
 
 ## Environment
 

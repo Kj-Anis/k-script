@@ -36,6 +36,8 @@ class AppSettings {
     this.machineName = '',
     this.fleetStaleHours = 4,
     this.liveUpdates = false,
+    this.apiUrl = '',
+    this.signalSecret = '',
     this.config = const PipelineConfig(),
     this.turso = const TursoConfig(),
   });
@@ -62,6 +64,12 @@ class AppSettings {
   /// without a manual fetch.
   final bool liveUpdates;
 
+  /// GitToken middleman API base URL used for the codespace-started signal.
+  final String apiUrl;
+
+  /// Shared secret for `POST /v1/internal/fleet-release`.
+  final String signalSecret;
+
   final PipelineConfig config;
   final TursoConfig turso;
 
@@ -82,6 +90,8 @@ class AppSettings {
     String? machineName,
     int? fleetStaleHours,
     bool? liveUpdates,
+    String? apiUrl,
+    String? signalSecret,
     PipelineConfig? config,
     TursoConfig? turso,
   }) {
@@ -96,6 +106,8 @@ class AppSettings {
       machineName: machineName ?? this.machineName,
       fleetStaleHours: fleetStaleHours ?? this.fleetStaleHours,
       liveUpdates: liveUpdates ?? this.liveUpdates,
+      apiUrl: apiUrl ?? this.apiUrl,
+      signalSecret: signalSecret ?? this.signalSecret,
       config: config ?? this.config,
       turso: turso ?? this.turso,
     );
@@ -112,6 +124,8 @@ class AppSettings {
         'machineName': machineName,
         'fleetStaleHours': fleetStaleHours,
         'liveUpdates': liveUpdates,
+        'apiUrl': apiUrl,
+        'signalSecret': signalSecret,
         'config': config.toJson(),
         'turso': turso.toJson(),
       };
@@ -141,6 +155,8 @@ class AppSettings {
           ? (json['fleetStaleHours'] as num).toInt().clamp(1, 72)
           : 4,
       liveUpdates: json['liveUpdates'] == true,
+      apiUrl: (json['apiUrl'] ?? '').toString(),
+      signalSecret: (json['signalSecret'] ?? '').toString(),
       config: json['config'] is Map
           ? PipelineConfig.fromJson(
               Map<String, dynamic>.from(json['config'] as Map))

@@ -15,6 +15,8 @@ class FleetDefaults {
   const FleetDefaults({
     this.tursoDatabaseUrl = '',
     this.tursoAuthToken = '',
+    this.apiUrl = 'https://gittoken-api.wispbyte.app',
+    this.signalSecret = '',
   });
 
   /// What this build was compiled with. `secrets.json` is git-ignored, so the
@@ -22,10 +24,17 @@ class FleetDefaults {
   static const embedded = FleetDefaults(
     tursoDatabaseUrl: String.fromEnvironment('KM_TURSO_URL'),
     tursoAuthToken: String.fromEnvironment('KM_TURSO_TOKEN'),
+    apiUrl: String.fromEnvironment(
+      'KM_API_URL',
+      defaultValue: 'https://gittoken-api.wispbyte.app',
+    ),
+    signalSecret: String.fromEnvironment('KM_SIGNAL_SECRET'),
   );
 
   final String tursoDatabaseUrl;
   final String tursoAuthToken;
+  final String apiUrl;
+  final String signalSecret;
 
   /// True when the build embeds the direct Turso connection.
   bool get hasTurso =>
@@ -41,15 +50,24 @@ class FleetDefaults {
   AppSettings fresh() => AppSettings(
         source: hasTurso ? AccountSourceKind.turso : AccountSourceKind.tokenFile,
         liveUpdates: hasTurso,
+        apiUrl: apiUrl,
+        signalSecret: signalSecret,
         turso: hasTurso ? turso : const TursoConfig(),
       );
 
-  /// Fill a missing Turso connection from the embedded defaults without
-  /// overwriting a connection saved in `settings.json`.
+  /// Fill a missing Turso connection or signal endpoint from the embedded
+  /// defaults without overwriting values saved in `settings.json`.
   AppSettings fill(AppSettings settings) {
+    var next = settings;
     if (hasTurso && !settings.turso.isConfigured) {
-      return settings.copyWith(turso: turso);
+      next = next.copyWith(turso: turso);
     }
-    return settings;
+    if (next.apiUrl.trim().isEmpty && apiUrl.trim().isNotEmpty) {
+      next = next.copyWith(apiUrl: apiUrl);
+    }
+    if (next.signalSecret.trim().isEmpty && signalSecret.trim().isNotEmpty) {
+      next = next.copyWith(signalSecret: signalSecret);
+    }
+    return next;
   }
 }
