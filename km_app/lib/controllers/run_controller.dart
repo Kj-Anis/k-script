@@ -346,6 +346,7 @@ class RunController extends ChangeNotifier {
     logs.info(
       '${account.label}: session cycle complete; releasing the claim.',
     );
+    onFleetChanged?.call();
   }
 
   /// Give back anything still held after the cycle (for example a deploy that

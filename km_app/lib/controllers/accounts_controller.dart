@@ -9,6 +9,7 @@ import '../core/errors.dart';
 import '../core/format.dart';
 import '../models/account.dart';
 import '../models/app_settings.dart';
+import '../models/fleet_claim.dart';
 import '../models/fleet_row.dart';
 import '../models/fleet_snapshot.dart';
 import '../models/fleet_status.dart';
@@ -41,6 +42,7 @@ class AccountsController extends ChangeNotifier {
   AccountSourceKind _source = AccountSourceKind.tokenFile;
   bool _loading = false;
   bool _fetching = false;
+  int _fetchGeneration = 0;
   String? _error;
   String _search = '';
 
@@ -187,11 +189,15 @@ class AccountsController extends ChangeNotifier {
   }
 
   Future<void> fetchFleet(TursoConfig config) async {
+    final generation = ++_fetchGeneration;
     _fetching = true;
     _error = null;
     notifyListeners();
     try {
       final snapshot = await ledger.snapshot(config);
+      if (generation != _fetchGeneration) {
+        return;
+      }
       _fleet = snapshot;
       _fleetAccounts = [for (final row in snapshot.rows) row.toAccount()];
       for (final warning in snapshot.warnings) {
@@ -207,6 +213,9 @@ class AccountsController extends ChangeNotifier {
         '${suspended == 0 ? '' : ', $suspended suspended'}.',
       );
     } on Object catch (error) {
+      if (generation != _fetchGeneration) {
+        return;
+      }
       _error = error is ApiError
           ? '${error.message} (HTTP ${error.status})'
           : '$error';
@@ -219,9 +228,36 @@ class AccountsController extends ChangeNotifier {
       );
       logs.error('could not read the fleet table: $_error');
     } finally {
-      _fetching = false;
-      notifyListeners();
+      if (generation == _fetchGeneration) {
+        _fetching = false;
+        notifyListeners();
+      }
     }
+  }
+
+  /// Reflect freshly claimed fleet rows immediately, before the next Turso
+  /// fetch finishes, so "free to claim" and "ready to run" drop at the same
+  /// moment the run starts. Also invalidates any older in-flight fetch that
+  /// could otherwise overwrite the live view with a pre-claim snapshot.
+  void applyClaims(List<FleetClaim> claims) {
+    if (claims.isEmpty || _source != AccountSourceKind.turso) {
+      return;
+    }
+    _fetchGeneration += 1;
+    _fetching = false;
+    final byId = <String, FleetRow>{
+      for (final claim in claims) claim.id: claim.row,
+    };
+    final rows = [
+      for (final row in _fleet.rows) byId[row.id] ?? row,
+    ];
+    _fleet = FleetSnapshot(
+      rows: rows,
+      total: _fleet.total < rows.length ? rows.length : _fleet.total,
+      warnings: _fleet.warnings,
+    );
+    _fleetAccounts = [for (final row in rows) row.toAccount()];
+    notifyListeners();
   }
 
   /// Verify a pasted token and store it in the token file.

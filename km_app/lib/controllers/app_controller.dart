@@ -322,6 +322,7 @@ class AppController extends ChangeNotifier {
               '${snapshot.suspended.length} suspended).';
         }
         claims = acquired.claims;
+        accounts.applyClaims(claims);
         selected = [for (final claim in claims) claim.account];
         final extras = <String>[
           if (acquired.outOfQuota > 0) '${acquired.outOfQuota} out of quota',
