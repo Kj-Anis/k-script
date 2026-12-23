@@ -1,18 +1,15 @@
-/// The session-hour round: check, stop, rest, deploy again; plus `--refresh`
-/// and the keepalive loop. A port of `check_account()`, `recycle_round()`,
-/// `refresh_round()` and `keepalive_loop()`.
+/// The session-hour round: check, stop, rest, deploy again; plus `--refresh`.
+/// A port of `check_account()`, `recycle_round()` and `refresh_round()`.
 library;
 
 import 'dart:async';
 import 'dart:math';
 
 import '../core/clock.dart';
-import '../core/constants.dart';
 import '../core/errors.dart';
 import '../core/format.dart';
 import '../core/pool.dart';
 import '../core/runtime.dart';
-import '../core/shell.dart';
 import '../models/account.dart';
 import '../models/codespace.dart';
 import '../models/codespace_state.dart';
@@ -221,13 +218,10 @@ class RoundRunner {
 
   /// One session-hour cycle for a claimed batch.
   ///
-  /// While a codespace runs its hour it is touched every
-  /// [PipelineConfig.keepaliveMinutes] when that is set, so GitHub's default
-  /// idle timeout (30 min, left untouched) never fires. After
-  /// [PipelineConfig.stopDelayMinutes] the codespace is stopped, then after
-  /// [PipelineConfig.stopBreakMinutes] [onRelease] is called so the caller can
-  /// give the shared row back as inactive. Nothing is redeployed here: the
-  /// next cycle or Run scans the table and claims again.
+  /// After [PipelineConfig.stopDelayMinutes] the codespace is stopped, then
+  /// after [PipelineConfig.stopBreakMinutes] [onRelease] is called so the
+  /// caller can give the shared row back as inactive. Nothing is redeployed
+  /// here: the next cycle or Run scans the table and claims again.
   Future<bool> cycle(
     List<ScheduledCheck> scheduled, {
     required Future<void> Function(Account account) onRelease,
@@ -237,25 +231,10 @@ class RoundRunner {
       return true;
     }
     final workers = config.parallel < 1 ? 1 : config.parallel;
-    final keepalive = config.keepaliveMinutes > 0
-        ? Duration(milliseconds: (config.keepaliveMinutes * 60000).round())
-        : Duration.zero;
     final rest = _restTime;
-    final stopDelay = _stopDelay;
     var sequence = 0;
     final queue = <_CycleTask>[];
-    final now = runtime.nowUtc();
     for (final check in scheduled) {
-      final start = check.due.subtract(stopDelay);
-      if (keepalive > Duration.zero) {
-        var when = start.add(keepalive);
-        while (when.isBefore(check.due)) {
-          if (when.isAfter(now)) {
-            queue.add(_CycleTask(when, _CycleKind.touch, check, sequence++));
-          }
-          when = when.add(keepalive);
-        }
-      }
       queue.add(_CycleTask(check.due, _CycleKind.stop, check, sequence++));
     }
     int order(_CycleTask a, _CycleTask b) {
@@ -273,23 +252,17 @@ class RoundRunner {
     queue.sort(order);
     log('session cycle for ${scheduled.length} codespace(s): stop after '
         '${number(config.stopDelayMinutes)} min, release '
-        '${number(config.stopBreakMinutes)} min later'
-        '${keepalive > Duration.zero ? '; touching every ${number(config.keepaliveMinutes)} min' : ''}.');
+        '${number(config.stopBreakMinutes)} min later.');
 
     final stats = <String, AccountRoundRow>{};
     final running = <int, Future<_CycleDone>>{};
     var taskId = 0;
     var stopped = 0;
-    var touched = 0;
     var released = 0;
     var failures = 0;
 
     Future<_CycleDone> runTask(int id, _CycleTask task) async {
       try {
-        if (task.kind == _CycleKind.touch) {
-          await _touch(task.check.account, task.check.codespace);
-          return _CycleDone(id, task, null);
-        }
         if (task.kind == _CycleKind.stop) {
           return _CycleDone(id, task, await _stopForCycle(task.check));
         }
@@ -344,9 +317,7 @@ class RoundRunner {
         running.remove(done.id);
         final task = done.task;
         final check = task.check;
-        if (task.kind == _CycleKind.touch) {
-          touched += 1;
-        } else if (task.kind == _CycleKind.stop) {
+        if (task.kind == _CycleKind.stop) {
           final outcome = done.outcome;
           if (outcome != null) {
             if (outcome.stops > 0) {
@@ -371,7 +342,7 @@ class RoundRunner {
         }
       }
     } finally {
-      log('cycle: $stopped stopped, $touched touched, $released released'
+      log('cycle: $stopped stopped, $released released'
           '${failures > 0 ? ', $failures failure(s)' : ''}.');
       _report(stats);
     }
@@ -695,98 +666,6 @@ class RoundRunner {
   }
 
   // -------------------------------------------------------------------------
-  // Keepalive
-  // -------------------------------------------------------------------------
-
-  Future<void> keepalive(List<ScheduledCheck> scheduled) async {
-    final targets = [
-      for (final check in scheduled) (check.account, check.codespace),
-    ];
-    final interval =
-        Duration(milliseconds: (config.keepaliveMinutes * 60000).round());
-    log('keepalive: touching ${targets.length} codespace(s) every '
-        '${number(config.keepaliveMinutes)} min; Stop to stop.');
-
-    while (true) {
-      await runtime.sleep(interval);
-      for (final target in targets) {
-        runtime.throwIfCancelled();
-        final (account, name) = target;
-        await _touch(account, name);
-      }
-    }
-  }
-
-  /// Touch one codespace now (used by the deploy-pass keepalive timer).
-  Future<void> touchOne(Account account, String codespace) =>
-      _touch(account, codespace);
-
-  /// Touch one codespace: restore it if GitHub stopped it, make sure the
-  /// webtop container and the miner are running, and reset the idle timer.
-  Future<void> _touch(Account account, String name) async {
-    final rt = runtime.withLog((message) => log('keepalive: $name: $message'));
-    try {
-      final codespace = await api.getCodespace(account.token, name);
-      if (!codespace.state.isRunning) {
-        rt.log('${codespace.state.label}; starting and deploying again ...');
-        final result = await _pipeline(rt).run(account);
-        rt.log(result.ok ? 'running again' : 'could not restore');
-        return;
-      }
-
-      final alive = await gh.ssh(
-        account.token,
-        name,
-        'echo alive',
-        timeout: const Duration(seconds: 60),
-      );
-      if (!alive.ok) {
-        rt.log('ssh failed; will retry next tick');
-        return;
-      }
-
-      final inspect = await gh.ssh(
-        account.token,
-        name,
-        "docker inspect -f '{{.State.Running}}' $defaultContainer "
-        '2>/dev/null || echo missing',
-        timeout: const Duration(seconds: 60),
-      );
-      if (!inspect.stdout.trim().endsWith('true')) {
-        rt.log('container $defaultContainer is not running; restarting '
-            'it ...');
-        await _pipeline(rt).restartContainer(account, name);
-      }
-
-      final miner = await gh.ssh(
-        account.token,
-        name,
-        'docker exec -u root $defaultContainer bash -lc '
-            '${shellQuote("pgrep -x xmrig >/dev/null && echo miner-ok || echo miner-missing")}',
-        timeout: const Duration(seconds: 60),
-      );
-      if (!miner.stdout.contains('miner-ok')) {
-        rt.log('the miner is not running; starting the deploy again');
-        await _pipeline(rt).deployAgain(account, name);
-      }
-      rt.log('touched');
-    } on QuotaBlocked catch (error) {
-      if (writeQuotaJournal) {
-        await quota.markBlocked(
-          account.key,
-          error.message,
-          account: account.login,
-        );
-      }
-      rt.log('quota-blocked: ${error.message}');
-    } on CancelledException {
-      rethrow;
-    } on Object catch (error) {
-      rt.log('$error');
-    }
-  }
-
-  // -------------------------------------------------------------------------
   // Helpers
   // -------------------------------------------------------------------------
 
@@ -891,7 +770,7 @@ class _RoundDone {
   final CheckOutcome outcome;
 }
 
-enum _CycleKind { touch, stop, release }
+enum _CycleKind { stop, release }
 
 class _CycleTask {
   const _CycleTask(this.due, this.kind, this.check, this.sequence);

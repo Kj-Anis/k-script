@@ -595,15 +595,5 @@ class Pipeline {
     }
   }
 
-  /// Used by the keepalive loop when only the webtop container died.
-  Future<void> restartContainer(Account account, String name) async {
-    await _writeCompose(account.token, name);
-    await _dockerUp(account.token, name);
-  }
-
-  /// Used by the keepalive loop when the miner is gone.
-  Future<void> deployAgain(Account account, String name) =>
-      _cloneAndDeploy(account.token, name);
-
   static Duration _min(Duration a, Duration b) => a < b ? a : b;
 }

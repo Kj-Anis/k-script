@@ -65,7 +65,6 @@ class _SettingsViewState extends State<SettingsView> {
     'stopDelay',
     'stopBreak',
     'maxCycles',
-    'keepalive',
     'loops',
   ];
 
@@ -113,7 +112,6 @@ class _SettingsViewState extends State<SettingsView> {
       'stopDelay': number(config.stopDelayMinutes),
       'stopBreak': number(config.stopBreakMinutes),
       'maxCycles': '${config.maxCycles}',
-      'keepalive': number(config.keepaliveMinutes),
       'loops': '${config.loops}',
     };
     for (final key in _keys) {
@@ -178,7 +176,6 @@ class _SettingsViewState extends State<SettingsView> {
       noStop: _noStop,
       refresh: _refresh,
       maxCycles: _int('maxCycles', 0),
-      keepaliveMinutes: _double('keepalive', 0),
       loops: _int('loops', 1),
       noCreate: _noCreate,
       debug: _debug,
@@ -276,7 +273,6 @@ class _SettingsViewState extends State<SettingsView> {
     _fields['stopDelay']!.text = number(config.stopDelayMinutes);
     _fields['stopBreak']!.text = number(config.stopBreakMinutes);
     _fields['maxCycles']!.text = '${config.maxCycles}';
-    _fields['keepalive']!.text = number(config.keepaliveMinutes);
     _fields['loops']!.text = '${config.loops}';
     setState(() {
       _stopAfter = config.stopAfter;
@@ -610,7 +606,6 @@ class _SettingsViewState extends State<SettingsView> {
                   _field('stopDelay', 'Codespace timer (min)'),
                   _field('stopBreak', 'Rest after stop (min)'),
                   _field('maxCycles', 'Max checks (0 = endless)', digits: true),
-                  _field('keepalive', 'Keepalive (min, 0 = off)'),
                   _field('loops', 'Loops (0 = endless)', digits: true),
                 ]),
                 const SizedBox(height: 4),
@@ -627,10 +622,7 @@ class _SettingsViewState extends State<SettingsView> {
                   'Every account timer stops its codespace with that '
                   'account\'s GitHub token, rests, then releases the shared '
                   'row back to free so the next cycle/Run scans and claims '
-                  'again. Keepalive touches each codespace every N minutes to '
-                  'hold GitHub\'s default 30-minute idle timeout off (must be '
-                  'shorter than the codespace timer). Refresh and "leave '
-                  'running" contradict each other.',
+                  'again. Refresh and "leave running" contradict each other.',
                   style: Theme.of(context).textTheme.bodySmall
                       ?.copyWith(color: scheme.onSurfaceVariant),
                 ),

@@ -150,7 +150,7 @@ void main() {
         isTrue);
   });
 
-  test('cycle touches during the hour, stops, rests and releases', () async {
+  test('cycle stops, rests and releases', () async {
     final log = <String>[];
     final releases = <String>[];
     final api = FakeApi(current: codespace(idle: 30));
@@ -166,7 +166,6 @@ void main() {
         stopAfter: StopAfter.codespace,
         stopDelayMinutes: 60,
         stopBreakMinutes: 10,
-        keepaliveMinutes: 20,
         parallel: 1,
         gap: Gap.zero,
       ),
@@ -189,7 +188,7 @@ void main() {
     );
 
     expect(ok, isTrue);
-    expect(gh.count('echo alive'), 2, reason: 'touched at 09:20 and 09:40');
+    expect(gh.count('echo alive'), 0, reason: 'keepalive was removed');
     expect(api.calls, contains('stop'));
     expect(releases, hasLength(1));
     expect(releases.single, startsWith('mapi299@2026-12-17T10:10:00'));

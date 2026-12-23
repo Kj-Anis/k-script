@@ -41,7 +41,6 @@ class PipelineConfig {
     this.noStop = false,
     this.refresh = false,
     this.maxCycles = 0,
-    this.keepaliveMinutes = 0,
     this.loops = 1,
     this.noCreate = false,
     this.debug = false,
@@ -119,9 +118,6 @@ class PipelineConfig {
   /// `--max-cycles`: stop after N checks; 0 is endless.
   final int maxCycles;
 
-  /// `--keepalive`: minutes between touches; 0 is off.
-  final double keepaliveMinutes;
-
   /// `--loops`: 0 is endless.
   final int loops;
 
@@ -188,14 +184,6 @@ class PipelineConfig {
     if (loops < 0) {
       errors.add('loops must be 0 (endless) or positive');
     }
-    if (keepaliveMinutes < 0) {
-      errors.add('keepalive cannot be negative');
-    }
-    if (keepaliveMinutes > 0 &&
-        stopDelayMinutes > 0 &&
-        keepaliveMinutes >= stopDelayMinutes) {
-      errors.add('keepalive must be shorter than the codespace timer');
-    }
     if (refresh && noStop) {
       errors.add('refresh and "leave running" contradict each other');
     }
@@ -232,7 +220,6 @@ class PipelineConfig {
     bool? noStop,
     bool? refresh,
     int? maxCycles,
-    double? keepaliveMinutes,
     int? loops,
     bool? noCreate,
     bool? debug,
@@ -265,7 +252,6 @@ class PipelineConfig {
       noStop: noStop ?? this.noStop,
       refresh: refresh ?? this.refresh,
       maxCycles: maxCycles ?? this.maxCycles,
-      keepaliveMinutes: keepaliveMinutes ?? this.keepaliveMinutes,
       loops: loops ?? this.loops,
       noCreate: noCreate ?? this.noCreate,
       debug: debug ?? this.debug,
@@ -299,7 +285,6 @@ class PipelineConfig {
         'noStop': noStop,
         'refresh': refresh,
         'maxCycles': maxCycles,
-        'keepaliveMinutes': keepaliveMinutes,
         'loops': loops,
         'noCreate': noCreate,
         'debug': debug,
@@ -337,7 +322,6 @@ class PipelineConfig {
       noStop: json['noStop'] == true,
       refresh: json['refresh'] == true,
       maxCycles: _int(json['maxCycles']) ?? 0,
-      keepaliveMinutes: _double(json['keepaliveMinutes']) ?? 0,
       loops: _int(json['loops']) ?? fallback.loops,
       noCreate: json['noCreate'] == true,
       debug: json['debug'] == true,

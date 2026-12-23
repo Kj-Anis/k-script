@@ -83,7 +83,6 @@ class RunController extends ChangeNotifier {
   final Set<String> _released = <String>{};
   final Set<String> _suspended = <String>{};
   final Set<String> _started = <String>{};
-  final Set<String> _timerStopped = <String>{};
   Completer<void>? _finished;
 
   RunStatus _status = RunStatus.idle;
@@ -164,7 +163,6 @@ class RunController extends ChangeNotifier {
     _released.clear();
     _suspended.clear();
     _started.clear();
-    _timerStopped.clear();
     _finished = Completer<void>();
     _progress = RunProgress(
       total: accounts.length,
@@ -522,59 +520,8 @@ class RunController extends ChangeNotifier {
         ),
       );
 
-      // While the deploy pass is still working through later accounts and
-      // while earlier accounts wait out their own timer, touch the codespaces
-      // that are already up so GitHub's idle timeout does not close them early.
-      Timer? passKeepalive;
-      Future<void>? passTouches;
-      if (config.keepaliveMinutes > 0) {
-        final interval = Duration(
-          milliseconds: (config.keepaliveMinutes * 60000).round(),
-        );
-        final keeper = _roundRunner(gh, config, runtime);
-        passKeepalive = Timer.periodic(interval, (_) {
-          if (passTouches != null || runtime.isCancelled) {
-            return;
-          }
-          final targets = <(Account, String)>[];
-          for (final claim in _claims.values) {
-            if (_released.contains(claim.id) ||
-                _timerStopped.contains(claim.id)) {
-              continue;
-            }
-            final row = _rows[claim.key];
-            if (row != null && row.codespace.isNotEmpty) {
-              targets.add((claim.account, row.codespace));
-            }
-          }
-          if (targets.isEmpty) {
-            return;
-          }
-          passTouches = () async {
-            try {
-              for (final target in targets) {
-                if (runtime.isCancelled) {
-                  return;
-                }
-                await keeper.touchOne(target.$1, target.$2);
-              }
-            } finally {
-              passTouches = null;
-            }
-          }();
-        });
-      }
-
       try {
         final DeploySummary pass = await deploy.runPass(passAccounts);
-        final pendingTouches = passTouches;
-        if (pendingTouches != null) {
-          try {
-            await pendingTouches;
-          } on CancelledException {
-            // Stop requested; the outer finally cancels the timers below.
-          }
-        }
         deployedTotal += pass.ok;
         failedTotal += pass.failed;
         quotaTotal += pass.quota;
@@ -628,11 +575,9 @@ class RunController extends ChangeNotifier {
           _released.clear();
           _suspended.clear();
           _started.clear();
-          _timerStopped.clear();
         }
         loopCompleted = true;
       } finally {
-        passKeepalive?.cancel();
         if (runtime.isCancelled || !loopCompleted) {
           timers.cancelAll();
         }
@@ -648,13 +593,6 @@ class RunController extends ChangeNotifier {
         '${quotaTotal > 0 ? ', $quotaTotal out of quota' : ''}'
         '${roundFailures > 0 ? ', $roundFailures round failure(s)' : ''}.';
     logs.info(_summary!);
-
-    if (config.noStop && config.keepaliveMinutes > 0 && scheduled.isNotEmpty) {
-      _progress = _progress.copyWith(phase: 'keepalive');
-      notifyListeners();
-      final runner = _roundRunner(gh, config, runtime);
-      await runner.keepalive(scheduled);
-    }
   }
 
   /// After a full pass, read the table again and claim rows that became free
@@ -833,9 +771,6 @@ class RunController extends ChangeNotifier {
     PipelineConfig config,
     RunRuntime runtime,
   ) async {
-    final claim = _claims[account.key];
-    final timerId = claim?.id ?? account.key;
-    _timerStopped.add(timerId);
     final result = await stopService.stop(account, codespace, log: _log);
     final row = _rowFor(account);
     if (result.ok) {

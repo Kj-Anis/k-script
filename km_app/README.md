@@ -190,10 +190,7 @@ The rules a run follows:
    becomes `status = suspend`. With `loops = 1` the Run ends after all account
    timers finish (press Run again to scan and claim afresh); `loops = 0`
    (endless) or `>1` starts the next cycle by scanning the table again and
-   claiming up to the account limit. The optional `keepaliveMinutes` touches
-   each codespace during the deploy pass and while waiting for its timer so
-   GitHub's default 30-minute idle timeout stays untouched but never stops it
-   early.
+   claiming up to the account limit. Keepalive is not used.
 5. A claim older than the *stale claim* window (4 h by default, Settings →
    Fleet identity) is treated as abandoned by a crashed PC and may be taken
    over. An active row is kept until its per-account timer releases it or the

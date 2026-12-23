@@ -38,7 +38,6 @@ PipelineConfig timerConfig({int accountLimit = 2}) => PipelineConfig(
       accountLimit: accountLimit,
       stopDelayMinutes: 40,
       stopBreakMinutes: 0,
-      keepaliveMinutes: 0,
     );
 
 /// A FakeApi whose `findCodespace` for [blockedToken] waits for [gate].

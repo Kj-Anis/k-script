@@ -175,15 +175,6 @@ void main() {
         anyElement(contains('parallel must be at least 1')),
       );
       expect(
-        const PipelineConfig(keepaliveMinutes: 5).validate(),
-        isEmpty,
-        reason: 'keepalive also works during the session-hour cycle',
-      );
-      expect(
-        const PipelineConfig(keepaliveMinutes: 70).validate(),
-        anyElement(contains('keepalive must be shorter than the codespace timer')),
-      );
-      expect(
         const PipelineConfig(refresh: true, noStop: true).validate(),
         anyElement(
           contains('refresh and "leave running" contradict each other'),
@@ -210,7 +201,6 @@ void main() {
         retryDelay: Duration(seconds: 7),
         accountLimit: 12,
         noStop: true,
-        keepaliveMinutes: 5,
       );
       final restored = PipelineConfig.fromJson(config.toJson());
 
@@ -222,7 +212,6 @@ void main() {
       expect(restored.retryDelay, const Duration(seconds: 7));
       expect(restored.accountLimit, 12);
       expect(restored.noStop, isTrue);
-      expect(restored.keepaliveMinutes, 5);
     });
   });
 
