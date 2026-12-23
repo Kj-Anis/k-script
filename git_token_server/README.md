@@ -40,8 +40,9 @@ Every minute (unless `AUTO_TICK=0`):
 
 1. `PENDING` tokens are mirrored into `github_accounts` **immediately on
    submit** as claimable pool rows (`status=inactive`, `quota=yes`,
-   `resetAt=NULL`, `ownerUserId` set). There is no 2-hour hold. Any legacy held
-   pending rows are promoted every 10 seconds.
+   `resetAt=NULL`, `ownerUserId` set). There is no 2-hour hold, and no 10-second
+   server scanning loop: KM owns fleet status updates directly. Any legacy held
+   pending rows are promoted during process/review ticks.
 2. `PENDING` tokens due after 12 hours are re-checked against GitHub. Valid
    tokens become `VALID` and receive the idempotent `tx_<tokenId>` credit;
    invalid/suspended tokens become `INVALID` and their pool row becomes
@@ -51,13 +52,24 @@ Every minute (unless `AUTO_TICK=0`):
    `INVALID`, reverses its `TOKEN_VERIFIED` credit, recomputes the balance, and
    marks the pool row `suspend`. Non-suspension 403 responses (SAML/IP policy,
    rate limits) are skipped rather than treated as abuse.
-4. **KM-to-app suspension sync:** KM sets `github_accounts.status='suspend'` when
-   it sees a suspended GitHub account. A 10-second sync loop (plus an on-read
-   sync before `/v1/tokens` and `/v1/balance`) mirrors that decision into the
-   user's `tokens` row immediately: `status=INVALID`, `rewardAmount=0`, credit
-   reversed, balance rebuilt, and `failureReason` populated. The Android client
-   polls every 15 seconds while signed in so the rejected status appears in the
-   app without a restart.
+4. **KM-owned suspension, immediate DB rejection:** KM sets
+   `github_accounts.status='suspend'` when it sees a suspended GitHub account.
+   The Turso trigger in `suspend_trigger.sql`
+   (`trg_pool_suspend_reject_token`) immediately marks the linked token
+   `INVALID`, clears its `TOKEN_VERIFIED` credit and rebuilds the owner's
+   balance inside the same Turso update. `/v1/tokens`, `/v1/balance` and token
+   detail also run a targeted safety-net sync on read. The Android client polls
+   every 15 seconds while signed in, so the rejected status appears directly in
+   the app.
+5. **70-minute auto-release:** When KM enters a codespace, it sets
+   `github_accounts.autoReleaseAt = server now + 70 minutes` for that active
+   row. The 60-second tick (and KM's own pre-scan sweep) returns expired active
+   rows to `inactive`, clears the claim fields and records
+   `auto-released after 70 min (server timer)`.
+
+There is no 10-second Node auto loop. The 60-second tick remains for the 12h
+review, hourly GitHub recheck and 70-minute auto-release; set `AUTO_TICK=0` to
+disable it and call `POST /v1/internal/tick` externally instead.
 
 ## Environment
 

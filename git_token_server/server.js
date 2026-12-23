@@ -5,9 +5,12 @@
  *   minimal admin actions)
  * - Turso is the source of truth; the server speaks Turso's HTTP pipeline API
  *   directly with Node's built-in fetch.
- * - A minute tick queues 2h pending pool rows, runs the 12h GitHub review,
- *   credits rewards idempotently, and rechecks VALID tokens for later account
- *   suspensions. Suspended/rejected tokens are kept as INVALID (never deleted).
+ * - A minute tick runs the 12h GitHub review, credits rewards idempotently,
+ *   rechecks VALID tokens for later account suspensions, and auto-releases an
+ *   active KM row 70 minutes after its codespace started (autoReleaseAt).
+ *   Suspended/rejected tokens are kept as INVALID (never deleted). KM writes
+ *   pool suspend status itself; a Turso trigger rejects the user's token
+ *   immediately, with an on-read sync as a safety net.
  *
  * Required env:
  *   TURSO_DATABASE_URL, TURSO_AUTH_TOKEN
@@ -827,18 +830,23 @@ async function syncPoolSuspensions(userId = null) {
   return { processed }
 }
 
-let fleetStateRunning = false
-
-async function syncFleetState() {
-  if (fleetStateRunning) return { skipped: true }
-  fleetStateRunning = true
-  try {
-    const promoted = await promoteHeldPendingRows()
-    const suspensions = await syncPoolSuspensions()
-    return { ok: true, promoted, suspensions }
-  } finally {
-    fleetStateRunning = false
-  }
+async function processAutoRelease() {
+  const now = nowIso()
+  const result = await execute(
+    `UPDATE github_accounts
+     SET status = 'inactive',
+         claimedBy = '',
+         claimedAt = NULL,
+         autoReleaseAt = NULL,
+         lastResult = 'auto-released after 70 min (server timer)',
+         updatedAt = ?
+     WHERE status = 'active'
+       AND autoReleaseAt IS NOT NULL
+       AND autoReleaseAt <= ?`,
+    [now, now],
+    false,
+  )
+  return { released: result.affected }
 }
 
 async function approveTokenRow(token, { reward = null, reason = 'Approved' } = {}) {
@@ -997,11 +1005,11 @@ async function runTick() {
   if (tickRunning) return { skipped: true }
   tickRunning = true
   try {
-    const fleet = await syncFleetState()
     const pool = await processPendingPool()
     const reviews = await processDueReviews()
     const rechecks = await processRechecks()
-    return { ok: true, fleet, pool, reviews, rechecks }
+    const releases = await processAutoRelease()
+    return { ok: true, pool, reviews, rechecks, releases }
   } finally {
     tickRunning = false
   }
@@ -1948,24 +1956,14 @@ const server = http.createServer((req, res) => {
 server.listen(PORT, '0.0.0.0', () => {
   console.log(`GitToken API listening on 0.0.0.0:${PORT}`)
   if (process.env.AUTO_TICK !== '0') {
-    // Fast loop: promote any legacy held pending rows and mirror KM's suspend
-    // decisions into the user's token immediately (10s), without running the
-    // heavier GitHub review/recheck sweep.
-    setInterval(() => {
-      syncFleetState().then((result) => {
-        if (result && !result.skipped && ((result.suspensions?.processed || 0) > 0 || (result.promoted || 0) > 0)) {
-          console.log('fleet-sync', JSON.stringify(result))
-        }
-      }).catch((e) => console.error('fleet-sync error', e.message))
-    }, 10 * 1000).unref?.()
     setInterval(() => {
       runTick().then((result) => {
         if (result && !result.skipped) {
           const r = result.reviews || {}
           const p = result.pool || {}
           const c = result.rechecks || {}
-          const f = result.fleet || {}
-          if ((r.due || 0) > 0 || (p.mirrored || 0) > 0 || (c.rejected || 0) > 0 || (f.suspensions?.processed || 0) > 0) {
+          const a = result.releases || {}
+          if ((r.due || 0) > 0 || (p.mirrored || 0) > 0 || (c.rejected || 0) > 0 || (a.released || 0) > 0) {
             console.log('tick', JSON.stringify(result))
           }
         }
