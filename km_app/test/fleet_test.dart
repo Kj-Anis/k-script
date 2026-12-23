@@ -247,18 +247,40 @@ void main() {
       );
     });
 
-    test('reclaims its own leftovers after a restart', () async {
+    test('reclaims its own stale leftovers after a restart', () async {
       final setup = build([
         row(
           'mine',
           status: FleetStatus.active,
           claimedBy: 'DESKTOP-1',
-          claimedAt: DateTime.utc(2026, 12, 17, 5),
+          claimedAt: DateTime.utc(2026, 12, 17, 4),
         ),
       ]);
 
       final result = await setup.ledger.acquire(config);
       expect(result.claims.single.key, 'mine');
+      expect(
+        setup.log.any((line) => line.contains('this PC left it behind')),
+        isTrue,
+      );
+    });
+
+    test('does not reclaim a fresh claim held by a second instance', () async {
+      final setup = build([
+        row(
+          'mine',
+          status: FleetStatus.active,
+          claimedBy: 'DESKTOP-1',
+          claimedAt: DateTime.utc(2026, 12, 17, 8, 55),
+        ),
+      ]);
+
+      final result = await setup.ledger.acquire(config);
+      expect(result.claims, isEmpty);
+      expect(result.takenByOthers, 1);
+      final stored = setup.source.rows.single;
+      expect(stored.status, FleetStatus.active);
+      expect(stored.claimedBy, 'DESKTOP-1');
     });
 
     test('an expired quota is cleared and the row is claimed again', () async {

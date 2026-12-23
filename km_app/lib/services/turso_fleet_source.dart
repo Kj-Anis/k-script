@@ -331,13 +331,12 @@ class TursoFleetSource extends FleetSource {
             AND autoReleaseAt IS NOT NULL
             AND autoReleaseAt <= $_now)
           OR (status = 'active'
-            AND (claimedBy = ?
-              OR claimedAt IS NULL
+            AND (claimedAt IS NULL
               OR claimedAt <= strftime('%Y-%m-%dT%H:%M:%fZ','now', ?)))
         )
       RETURNING $_selectColumns
       ''',
-      args: [machine, id, machine, stale],
+      args: [machine, id, stale],
     );
     if (result.rows.isEmpty) {
       return null;

@@ -10,6 +10,7 @@ import 'dart:io';
 import 'package:flutter/foundation.dart';
 
 import '../core/clock.dart';
+import '../core/errors.dart';
 import '../core/format.dart';
 import '../core/paths.dart';
 import '../models/account.dart';
@@ -63,6 +64,7 @@ class AppController extends ChangeNotifier {
   bool liveConnected = false;
 
   Timer? _pollTimer;
+  bool _startingRun = false;
 
   /// The name written into `claimedBy`: the host name unless the user typed
   /// one in Settings. Every PC that runs KM needs a different value.
@@ -286,76 +288,81 @@ class AppController extends ChangeNotifier {
   /// The Run button. With the Turso source this first claims free rows from
   /// the shared table, so two PCs never work on the same account.
   Future<String?> startRun(RunMode mode) async {
-    if (run.isRunning) {
+    if (run.isRunning || _startingRun) {
       return 'a run is already in progress.';
     }
-    var selected = accounts.eligible;
-    var claims = <FleetClaim>[];
+    _startingRun = true;
+    try {
+      var selected = accounts.eligible;
+      var claims = <FleetClaim>[];
 
-    if (settings.usesFleetTable) {
-      final connection = settings.turso;
-      if (!connection.isConfigured) {
-        return 'the Turso connection is not configured yet.';
-      }
-      // The dashboard's 0 means "all eligible accounts"; the ledger reads 0 as
-      // no cap. Out-of-quota rows are skipped without using up the limit, so a
-      // run of 200 still gets 200 usable accounts when the table has spares.
-      final limit = settings.config.accountLimit;
-      FleetAcquisition acquired;
-      try {
-        acquired = await fleet.acquire(connection, limit: limit);
-      } on Object catch (error) {
-        return 'could not claim accounts in the Turso table: $error';
-      }
-      for (final warning in acquired.warnings) {
-        logs.warning('fleet: $warning');
-      }
-      if (acquired.isEmpty) {
-        final snapshot = accounts.fleet;
-        return 'no free account with quota is left in the fleet table '
-            '(${plural(snapshot.inUse.length, 'account')} in use, '
-            '${snapshot.outOfQuota.length} out of quota, '
-            '${snapshot.suspended.length} suspended).';
-      }
-      claims = acquired.claims;
-      selected = [for (final claim in claims) claim.account];
-      final extras = <String>[
-        if (acquired.outOfQuota > 0) '${acquired.outOfQuota} out of quota',
-        if (acquired.takenByOthers > 0)
-          '${acquired.takenByOthers} in use elsewhere',
-      ];
-      logs.success(
-        'fleet: claimed ${plural(claims.length, 'account')} as '
-        '$machineName${extras.isEmpty ? '' : ' (${extras.join(', ')})'}.',
-      );
-      unawaited(fetchFleet());
-    }
-
-    if (selected.isEmpty) {
-      return 'there are no accounts to run.';
-    }
-    final error = await run.start(
-      mode: mode,
-      accounts: selected,
-      config: settings.config,
-      ghPath: resolvedGhPath,
-      fleetClaims: claims,
-    );
-    if (error != null) {
-      // The run never started, so nothing owns the claims: give them back now
-      // instead of leaving them active until they go stale.
-      if (claims.isNotEmpty) {
-        await fleet.releaseAll(
-          settings.turso,
-          claims,
-          FleetOutcome.stopped,
-          detail: error,
+      if (settings.usesFleetTable) {
+        final connection = settings.turso;
+        if (!connection.isConfigured) {
+          return 'the Turso connection is not configured yet.';
+        }
+        // The dashboard's 0 means "all eligible accounts"; the ledger reads 0 as
+        // no cap. Out-of-quota rows are skipped without using up the limit, so a
+        // run of 200 still gets 200 usable accounts when the table has spares.
+        final limit = settings.config.accountLimit;
+        FleetAcquisition acquired;
+        try {
+          acquired = await fleet.acquire(connection, limit: limit);
+        } on Object catch (error) {
+          return 'could not claim accounts in the Turso table: $error';
+        }
+        for (final warning in acquired.warnings) {
+          logs.warning('fleet: $warning');
+        }
+        if (acquired.isEmpty) {
+          final snapshot = accounts.fleet;
+          return 'no free account with quota is left in the fleet table '
+              '(${plural(snapshot.inUse.length, 'account')} in use, '
+              '${snapshot.outOfQuota.length} out of quota, '
+              '${snapshot.suspended.length} suspended).';
+        }
+        claims = acquired.claims;
+        selected = [for (final claim in claims) claim.account];
+        final extras = <String>[
+          if (acquired.outOfQuota > 0) '${acquired.outOfQuota} out of quota',
+          if (acquired.takenByOthers > 0)
+            '${acquired.takenByOthers} in use elsewhere',
+        ];
+        logs.success(
+          'fleet: claimed ${plural(claims.length, 'account')} as '
+          '$machineName${extras.isEmpty ? '' : ' (${extras.join(', ')})'}.',
         );
         unawaited(fetchFleet());
       }
+
+      if (selected.isEmpty) {
+        return 'there are no accounts to run.';
+      }
+      final error = await run.start(
+        mode: mode,
+        accounts: selected,
+        config: settings.config,
+        ghPath: resolvedGhPath,
+        fleetClaims: claims,
+      );
+      if (error != null) {
+        // The run never started, so nothing owns the claims: give them back now
+        // instead of leaving them active until they go stale.
+        if (claims.isNotEmpty) {
+          await fleet.releaseAll(
+            settings.turso,
+            claims,
+            FleetOutcome.stopped,
+            detail: error,
+          );
+          unawaited(fetchFleet());
+        }
+        return error;
+      }
       return error;
+    } finally {
+      _startingRun = false;
     }
-    return error;
   }
 
   /// Set the server-side 70-minute auto-release for one account whose
@@ -377,36 +384,61 @@ class AppController extends ChangeNotifier {
     final apiUrl = settings.apiUrl.trim().replaceAll(RegExp(r'/+$'), '');
     final secret = settings.signalSecret.trim();
     if (apiUrl.isNotEmpty && secret.isNotEmpty) {
-      final client = HttpClient()..connectionTimeout = const Duration(seconds: 10);
-      try {
-        final request = await client.postUrl(
-          Uri.parse('$apiUrl/v1/internal/fleet-release'),
-        );
-        request.headers.set('content-type', 'application/json');
-        request.headers.set('x-fleet-secret', secret);
-        request.add(utf8.encode(jsonEncode({
-          'action': 'codespace-started',
-          'id': claim.id,
-        })));
-        final response = await request.close().timeout(const Duration(seconds: 15));
-        final body = await response.transform(utf8.decoder).join();
-        if (response.statusCode == 200) {
-          logs.info(
-            'fleet: server auto-release timer for ${claim.key} set to '
-            'now + 70 min (signal).',
+      var sent = false;
+      final uri = Uri.parse('$apiUrl/v1/internal/fleet-release');
+      final body = utf8.encode(jsonEncode({
+        'action': 'codespace-started',
+        'id': claim.id,
+      }));
+      while (true) {
+        final client = tls.createClient(timeout: const Duration(seconds: 10));
+        try {
+          final request = await client
+              .postUrl(uri)
+              .timeout(const Duration(seconds: 15));
+          request.headers.set('content-type', 'application/json');
+          request.headers.set('x-fleet-secret', secret);
+          request.headers.contentLength = body.length;
+          request.add(body);
+          final response =
+              await request.close().timeout(const Duration(seconds: 15));
+          final text = await response
+              .transform(utf8.decoder)
+              .join()
+              .timeout(const Duration(seconds: 15));
+          if (response.statusCode == 200) {
+            logs.info(
+              'fleet: server auto-release timer for ${claim.key} set to '
+              'now + 70 min (signal).',
+            );
+            sent = true;
+          } else {
+            logs.warning(
+              'fleet: release signal for ${claim.key} returned HTTP '
+              '${response.statusCode}: ${text.trim()}',
+            );
+          }
+          break;
+        } on HandshakeException catch (error) {
+          if (tls.nextSource()) {
+            continue;
+          }
+          logs.warning(
+            'fleet: release signal for ${claim.key} failed: '
+            '${tlsHelp(error.message)}',
           );
-          return;
+          break;
+        } on Object catch (error) {
+          logs.warning(
+            'fleet: release signal for ${claim.key} failed: $error',
+          );
+          break;
+        } finally {
+          client.close(force: true);
         }
-        logs.warning(
-          'fleet: release signal for ${claim.key} returned HTTP '
-          '${response.statusCode}: ${body.trim()}',
-        );
-      } on Object catch (error) {
-        logs.warning(
-          'fleet: release signal for ${claim.key} failed: $error',
-        );
-      } finally {
-        client.close(force: true);
+      }
+      if (sent) {
+        return;
       }
     }
     try {

@@ -112,8 +112,9 @@ class FleetLedger {
         }
 
         if (candidate.status == FleetStatus.active &&
-            candidate.claimedBy != machine &&
             !candidate.isStale(now, staleAfter)) {
+          // Held by another PC, or by a second run/instance on this same PC.
+          // A fresh claim is never taken over; only a stale one is.
           takenByOthers += 1;
           continue;
         }

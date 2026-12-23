@@ -1,11 +1,12 @@
 /// Public CA roots shipped with KM.
 ///
 /// GitHub API/github.com, the Codespaces tunnel relay
-/// (`*.rel.tunnels.api.visualstudio.com`), Turso and raw.githubusercontent.com
-/// use roots a trimmed Windows Server image can lack: Starfield G2, USERTrust
-/// ECC / Sectigo E46, Microsoft TLS RSA Root G2 and ISRG Root X1. These public
-/// CA certificates are added next to the platform store, so normal
-/// verification stays on. The same PEM is written to
+/// (`*.rel.tunnels.api.visualstudio.com`), Turso, Wispbyte's
+/// `gittoken-api.wispbyte.app` and raw.githubusercontent.com use roots a
+/// trimmed Windows Server image can lack: Starfield G2, USERTrust ECC /
+/// Sectigo E46, Microsoft TLS RSA Root G2, ISRG Root X1 and Google Trust
+/// Services GTS Root R4. These public CA certificates are added next to the
+/// platform store, so normal verification stays on. The same PEM is written to
 /// bundled/certs/bundled-ca.pem for gh's SSL_CERT_FILE.
 library;
 
@@ -285,5 +286,18 @@ xTOZnDVvfB+kS189DzljD/otUI6sGZT9v5fZjljMgGlAZzi2xhfrHKqvhFZSn2Al
 MnuQZvLjlzEiIsG1Oj2JFOG0kGq1MmKwljhVBvuKryqDTHrqGa3E9JQattAXUoet
 +QzlJ5xIPcay1LE+MA+TM6wC5aCgUmmg8sVILr9GwyZF5urX+Usp4ta44Em3upSv
 eM+HJyMso/L+NgtC+eHXJLur5sg=
+-----END CERTIFICATE-----
+-----BEGIN CERTIFICATE-----
+MIICCTCCAY6gAwIBAgINAgPlwGjvYxqccpBQUjAKBggqhkjOPQQDAzBHMQswCQYD
+VQQGEwJVUzEiMCAGA1UEChMZR29vZ2xlIFRydXN0IFNlcnZpY2VzIExMQzEUMBIG
+A1UEAxMLR1RTIFJvb3QgUjQwHhcNMTYwNjIyMDAwMDAwWhcNMzYwNjIyMDAwMDAw
+WjBHMQswCQYDVQQGEwJVUzEiMCAGA1UEChMZR29vZ2xlIFRydXN0IFNlcnZpY2Vz
+IExMQzEUMBIGA1UEAxMLR1RTIFJvb3QgUjQwdjAQBgcqhkjOPQIBBgUrgQQAIgNi
+AATzdHOnaItgrkO4NcWBMHtLSZ37wWHO5t5GvWvVYRg1rkDdc/eJkTBa6zzuhXyi
+QHY7qca4R9gq55KRanPpsXI5nymfopjTX15YhmUPoYRlBtHci8nHc8iMai/lxKvR
+HYqjQjBAMA4GA1UdDwEB/wQEAwIBhjAPBgNVHRMBAf8EBTADAQH/MB0GA1UdDgQW
+BBSATNbrdP9JNqPV2Py1PsVq8JQdjDAKBggqhkjOPQQDAwNpADBmAjEA6ED/g94D
+9J+uHXqnLrmvT/aDHQ4thQEd0dlq7A/Cr8deVl5c1RxYIigL9zC2L7F8AjEA8GE8
+p/SgguMh1YQdc4acLa/KNJvxn7kjNuK8YAOdgLOaVsjh4rsUecrNIdSUtUlD
 -----END CERTIFICATE-----
 ''';
